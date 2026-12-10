@@ -850,7 +850,7 @@ class TooLargeGradError(BatchSkipException):
 def keep_optimizer_implementation(optimizer: torch.optim.Optimizer):
     """Restores the configured optimizer implementation after loading state saved with another one."""
     for group in optimizer.param_groups:
-        for key in ("fused", "foreach", "capturable"):
+        for key in ("fused", "foreach", "capturable", "cuda_graph"):
             if key in optimizer.defaults:
                 group[key] = optimizer.defaults[key]
         if not (group.get("fused") or group.get("capturable")):

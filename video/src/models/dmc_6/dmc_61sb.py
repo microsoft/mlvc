@@ -103,18 +103,25 @@ class Encoder(CkptModule):
         depth_conv_block_params: dict,
         pixel_shuffle_factor: int,
         network_mode: NetworkMode,
+        ctx_ch: int | None = None,
+        num_blocks: int = 3,
+        ffn_channel_multiplier: float | None = None,
     ):
         super().__init__()
 
+        if num_blocks < 2:
+            raise ValueError(f"the encoder needs at least 2 blocks, got {num_blocks}")
         self.pixel_shuffle_factor = pixel_shuffle_factor
 
         conv_args = {"network_mode": network_mode}
         block_args: dict[str, Any] = {**depth_conv_block_params, "network_mode": network_mode}
+        if ffn_channel_multiplier is not None:
+            block_args["ffn_channel_multiplier"] = ffn_channel_multiplier
 
         self.conv1 = DMCConv2d(in_ch, mid_ch, 1, **conv_args)
         self.conv2 = nn.Sequential(
-            DepthConvBlock(mid_ch * 2, mid_ch, **block_args),
-            DepthConvBlock(mid_ch, mid_ch, **block_args),
+            DepthConvBlock(mid_ch + (ctx_ch or mid_ch), mid_ch, **block_args),
+            *(DepthConvBlock(mid_ch, mid_ch, **block_args) for _ in range(num_blocks - 2)),
         )
         self.conv3 = DepthConvBlock(mid_ch, mid_ch, **block_args)
         self.down = DMCConv2d(mid_ch, out_ch, 3, stride=2, padding=1, **conv_args)
@@ -193,19 +200,23 @@ class ReconGeneration(CkptModule):
         depth_conv_block_params: dict,
         pixel_shuffle_factor: int,
         network_mode: NetworkMode,
+        num_blocks: int = 4,
+        ffn_channel_multiplier: float | None = None,
     ):
         super().__init__()
 
+        if num_blocks < 1:
+            raise ValueError(f"the recon net needs at least 1 block, got {num_blocks}")
         self.pixel_shuffle_factor = pixel_shuffle_factor
 
         conv_args = {"network_mode": network_mode}
         block_args: dict[str, Any] = {**depth_conv_block_params, "network_mode": network_mode}
+        if ffn_channel_multiplier is not None:
+            block_args["ffn_channel_multiplier"] = ffn_channel_multiplier
 
         self.conv = nn.Sequential(
             DepthConvBlock(in_ch, mid_ch, **block_args),
-            DepthConvBlock(mid_ch, mid_ch, **block_args),
-            DepthConvBlock(mid_ch, mid_ch, **block_args),
-            DepthConvBlock(mid_ch, mid_ch, **block_args),
+            *(DepthConvBlock(mid_ch, mid_ch, **block_args) for _ in range(num_blocks - 1)),
         )
         self.head = DMCConv2d(mid_ch, out_ch, 1, **conv_args)
 
@@ -351,6 +362,12 @@ class DMC(CompressionModel):
         pixel_shuffle_factor: int = 8,
         hyperprior_num_blocks: int = 3,
         hyperprior_variant: str = "full",
+        hyperprior_mid_channels: int | None = None,
+        encoder_channels: int | None = None,
+        encoder_num_blocks: int = 3,
+        encoder_ffn_channel_multiplier: float | None = None,
+        recon_num_blocks: int = 4,
+        recon_ffn_channel_multiplier: float | None = None,
         feature_extractor_num_conv1_layers: int = 2,
         feature_extractor_num_conv2_layers: int = 4,
         input_offset: float | None = None,
@@ -390,6 +407,13 @@ class DMC(CompressionModel):
         self.pixel_shuffle_factor = pixel_shuffle_factor
         self.hyperprior_num_blocks = hyperprior_num_blocks
         self.hyperprior_variant = hyperprior_variant
+        if hyperprior_mid_channels is not None and hyperprior_variant == "mini" and hyperprior_num_blocks == 1:
+            raise ValueError(
+                "hyperprior_mid_channels has no effect with hyperprior_variant mini and hyperprior_num_blocks 1: "
+                "the hyper encoder and decoder are then a single layer each, without intermediate channels"
+            )
+        hyperprior_mid_channels = hyperprior_mid_channels or z_channels
+        encoder_channels = encoder_channels or hidden_channels
 
         if self.y_channels % self.y_scale_repeat != 0:
             raise ValueError(
@@ -432,16 +456,19 @@ class DMC(CompressionModel):
 
         self.encoder = Encoder(
             in_ch=input_channels,
-            mid_ch=hidden_channels,
+            mid_ch=encoder_channels,
             out_ch=y_channels,
             depth_conv_block_params=depth_conv_block_params,
             pixel_shuffle_factor=pixel_shuffle_factor,
             network_mode=NetworkMode.FP32,  # Always use FP32
+            ctx_ch=hidden_channels,
+            num_blocks=encoder_num_blocks,
+            ffn_channel_multiplier=encoder_ffn_channel_multiplier,
         )
 
         self.hyper_encoder = HyperEncoder(
             in_ch=y_channels,
-            mid_ch=z_channels,
+            mid_ch=hyperprior_mid_channels,
             out_ch=z_channels,
             depth_conv_block_params=depth_conv_block_params,
             network_mode=NetworkMode.FP32,  # Always use FP32
@@ -451,7 +478,7 @@ class DMC(CompressionModel):
 
         self.hyper_decoder = HyperDecoder(
             in_ch=z_channels,
-            mid_ch=z_channels,
+            mid_ch=hyperprior_mid_channels,
             out_ch=y_channels,
             depth_conv_block_params=shared_depth_conv_block_params,
             network_mode=network_mode,
@@ -499,9 +526,11 @@ class DMC(CompressionModel):
             depth_conv_block_params=shared_depth_conv_block_params,
             pixel_shuffle_factor=pixel_shuffle_factor,
             network_mode=NetworkMode.FP32,
+            num_blocks=recon_num_blocks,
+            ffn_channel_multiplier=recon_ffn_channel_multiplier,
         )
 
-        self.q_encoder = nn.Parameter(torch.ones((self.get_qp_num() + extra_qp, hidden_channels, 1, 1)))
+        self.q_encoder = nn.Parameter(torch.ones((self.get_qp_num() + extra_qp, encoder_channels, 1, 1)))
         self.q_decoder = nn.Parameter(torch.ones((self.get_qp_num() + extra_qp, feature_channels, 1, 1)))
         self.q_feature = nn.Parameter(torch.ones((self.get_qp_num() + extra_qp, hidden_channels, 1, 1)))
         self.q_recon = nn.Parameter(torch.ones((self.get_qp_num() + extra_qp, recon_channels, 1, 1)))

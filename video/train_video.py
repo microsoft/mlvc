@@ -347,11 +347,16 @@ class TrainVideoApp(BaseTrainVideoApp):
             self.get_config_by_path("train.start_epoch", default=0, expected_type=numbers.Real)
         )
 
-        optimizer_type = self.get_config_by_path("train.optimizer.type", default="AdamW", expected_type=str)
-        optimizer_type = getattr(torch.optim, optimizer_type)
+        from src.utils.optimizers import MuonAdamW, get_optimizer_type, muon_adamw_kwargs
+
+        optimizer_type = get_optimizer_type(
+            self.get_config_by_path("train.optimizer.type", default="AdamW", expected_type=str)
+        )
 
         me_module_names = getattr(model, "me_module_names", None)
         flat_parameters = self.flat_parameters
+        if optimizer_type is MuonAdamW:
+            kwargs.update(muon_adamw_kwargs(model, flat_parameters, kwargs.get("muon_scope", "shape")))
         if flat_parameters is not None:
             if me_module_names is not None:
                 raise ValueError("train.flat_parameters does not support per-module optimizer parameter groups")

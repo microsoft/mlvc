@@ -83,6 +83,12 @@ def create_video_model(config: dict[str, Any]):
             gate_activation=config.get("gate_activation", "sigmoid"),
             chain_feature_adaptors=config.get("chain_feature_adaptors", False),
             hyperprior_variant=config.get("hyperprior_variant", "full"),
+            hyperprior_mid_channels=config.get("hyperprior_mid_channels"),
+            encoder_channels=config.get("encoder_channels"),
+            encoder_num_blocks=config.get("encoder_num_blocks", 3),
+            encoder_ffn_channel_multiplier=config.get("encoder_ffn_channel_multiplier"),
+            recon_num_blocks=config.get("recon_num_blocks", 4),
+            recon_ffn_channel_multiplier=config.get("recon_ffn_channel_multiplier"),
             feature_extractor_num_conv1_layers=config.get("feature_extractor_num_conv1_layers", 2),
             feature_extractor_num_conv2_layers=config.get("feature_extractor_num_conv2_layers", 4),
         )
