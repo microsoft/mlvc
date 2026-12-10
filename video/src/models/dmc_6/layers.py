@@ -240,6 +240,11 @@ class DepthConvBlock(DMCModule):
         )
 
         mid_ch = int(ffn_channel_multiplier * out_ch)
+        if mid_ch < 1 or (enable_chunk_add and mid_ch % num_chunks):
+            raise ValueError(
+                f"FFN width {mid_ch} (ffn_channel_multiplier {ffn_channel_multiplier} x {out_ch} channels) must be "
+                f"positive and, with chunk addition, divisible by num_chunks={num_chunks}"
+            )
         if not enable_chunk_add:
             self.ffn = DMCSequential(
                 conv_cls(out_ch, mid_ch, 1, bias=bias, **kwargs),

@@ -621,6 +621,51 @@ def test_fused_optimizer_resumes_from_non_fused_state(flat_parameters):
     assert all(s["step"].device.type == "cuda" and s["step"].item() == 2 for s in optimizer.state.values())
 
 
+class TableModule(torch.nn.Module):
+    """A conv layer and a matrix-shaped table that is not a layer weight, like DMC's per-rate q_encoder."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(3, 4, 3)
+        self.table = torch.nn.Parameter(torch.randn(5, 4, 1, 1))
+
+
+@pytest.mark.parametrize("flat_parameters", [False, True])
+def test_muon_scope_conv_leaves_tables_to_adamw(flat_parameters):
+    """create_optimizer gives MuonAdamW the configured muon_scope with the routing arguments of the layout."""
+    torch.manual_seed(0)
+    model = TableModule()
+    table = torch.nn.Parameter(model.table.detach().clone())
+    reference = torch.optim.AdamW([table], lr=0.1)
+    app = TrainVideoApp()
+    app._config = {
+        "train": {
+            "flat_parameters": flat_parameters,
+            "compile_model": False,
+            "learning_rate": 0.1,
+            "optimizer": {"type": "MuonAdamW", "params": {"muon_scope": "conv"}},
+        }
+    }
+    app._device = torch.device("cpu")
+    app.model = app.make_train_model(model)
+    app.optimizer = app.create_optimizer()
+    flat = app.flat_parameters
+    for _ in range(3):
+        grads = [torch.randn_like(p) for p in model.parameters()]
+        table.grad = dict(zip((n for n, _ in model.named_parameters()), grads, strict=True))["table"].clone()
+        if flat is None:
+            for p, g in zip(model.parameters(), grads, strict=True):
+                p.grad = g
+        else:
+            for f, group, views in zip(flat.flats, flat._groups, flat.flat_views(), strict=True):
+                f.grad = torch.zeros_like(f)
+                for view, i in zip(views(f.grad), group, strict=True):
+                    view.copy_(grads[i])
+        app.optimizer_step()
+        reference.step()
+    torch.testing.assert_close(model.table, table)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="compiled backends require CUDA")
 @pytest.mark.parametrize("backend", [None, "cudagraphs", "inductor"])
 def test_drift_loss_continues_without_flat_parameters_and_compiled_loss(backend):

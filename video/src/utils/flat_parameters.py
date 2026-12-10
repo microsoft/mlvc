@@ -7,7 +7,7 @@ A submodule that a step does not use gets no gradient, so the optimizer skips it
 element of a top-level ModuleList or ModuleDict gets its own flat tensor, since models often select one per call.
 """
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 import torch
@@ -115,8 +115,19 @@ class FlatParameters(nn.Module):
                 )
             self.flats[k].grad = None
 
+    def flat_views(self) -> list[Callable[[torch.Tensor], list[torch.Tensor]]]:
+        """Per flat tensor, the function that splits a tensor of its size into views shaped as its parameters."""
+        return [layout.views for layout in self._layouts]
+
+    def flat_names(self) -> list[list[str]]:
+        """Per flat tensor, the names of its parameters (in the order of flat_views)."""
+        return [[self._names[i] for i in group] for group in self._groups]
+
     def flatten_optimizer_state(self, state_dict: Mapping[str, Any]) -> dict[str, Any]:
-        """Converts the state dict of an optimizer over ``module.parameters()`` (one group) to one over ``flats``."""
+        """Converts the state dict of an optimizer over ``module.parameters()`` (one group) to one over ``flats``.
+
+        State tensors missing for some parameters of a flat tensor are zero there. Other top-level entries are kept.
+        """
         groups = state_dict["param_groups"]
         if len(groups) != 1 or len(groups[0]["params"]) != len(self._names):
             raise ValueError(
@@ -132,16 +143,19 @@ class FlatParameters(nn.Module):
             if not present:
                 continue
             flat_state: dict[str, Any] = {}
-            for key, value in present[0].items():
+            keys = dict.fromkeys(key for s in present for key in s)
+            for key in keys:
+                values = [s[key] for s in present if key in s]
+                value = values[0]
                 if not torch.is_tensor(value):
-                    flat_state[key] = value
+                    flat_state[key] = max(values) if key == "step" else value
                 elif key == "step":
                     # Parameters can only have different step counts if some were skipped.
-                    flat_state[key] = torch.stack([s[key] for s in present]).max()
+                    flat_state[key] = torch.stack(values).max()
                 else:
                     flat_value = value.new_zeros(layout.numel)
                     for i, view in zip(group, layout.views(flat_value)):
-                        if per_param[i]:
+                        if per_param[i] and key in per_param[i]:
                             if per_param[i][key].shape != view.shape:
                                 raise ValueError(
                                     f"optimizer state {key!r} of {self._names[i]} has shape "
@@ -151,10 +165,15 @@ class FlatParameters(nn.Module):
                     flat_state[key] = flat_value
             state[flat_id] = flat_state
 
-        return {"state": state, "param_groups": [dict(groups[0], params=list(range(len(self._groups))))]}
+        return {
+            **state_dict,
+            "state": state,
+            "param_groups": [dict(groups[0], params=list(range(len(self._groups))))],
+        }
 
     def unflatten_optimizer_state(self, state_dict: Mapping[str, Any]) -> dict[str, Any]:
-        """Converts the state dict of an optimizer over ``flats`` (one group) to one over ``module.parameters()``."""
+        """Converts the state dict of an optimizer over ``flats`` (one group) to one over ``module.parameters()``.
+        Other top-level entries are kept."""
         groups = state_dict["param_groups"]
         if len(groups) != 1 or len(groups[0]["params"]) != len(self._groups):
             raise ValueError(f"expected one optimizer parameter group with {len(self._groups)} flat parameters")
@@ -175,6 +194,7 @@ class FlatParameters(nn.Module):
             state.update(zip(group, per_param))
 
         return {
+            **state_dict,
             "state": dict(sorted(state.items())),
             "param_groups": [dict(groups[0], params=list(range(len(self._names))))],
         }
