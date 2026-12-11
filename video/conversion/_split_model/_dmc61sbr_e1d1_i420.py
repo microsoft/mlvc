@@ -12,6 +12,7 @@ from .._model_wrapper import ModelWrapper
 from ..types import (
     DecoderOutput,
     EncoderOutput,
+    ImageFormat,
     ModelData,
     ModelPartId,
     PaddingDirection,
@@ -86,6 +87,8 @@ class ReferenceManager(Dmc61sbrReferenceManager):
 
 
 class SplitModel(Dmc61srSplitModel):
+    SUPPORTED_IMAGE_FORMATS = (ImageFormat.YUV444_FP16,)
+
     def __init__(
         self,
         full_model: BaseFullModel,

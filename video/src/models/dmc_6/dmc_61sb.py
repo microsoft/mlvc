@@ -126,14 +126,17 @@ class Encoder(CkptModule):
         self.conv3 = DepthConvBlock(mid_ch, mid_ch, **block_args)
         self.down = DMCConv2d(mid_ch, out_ch, 3, stride=2, padding=1, **conv_args)
 
-    def internal_forward(self, x, ctx, quant_step):
-        feature = F.pixel_unshuffle(x, self.pixel_shuffle_factor)
-        feature = self.conv1(feature)
+    def encode_embedded(self, feature, ctx, quant_step):
         feature = self.conv2(torch.cat((feature, ctx), dim=1))
         feature = self.conv3(feature)
         feature = feature * quant_step
         feature = self.down(feature)
         return feature
+
+    def internal_forward(self, x, ctx, quant_step):
+        feature = F.pixel_unshuffle(x, self.pixel_shuffle_factor)
+        feature = self.conv1(feature)
+        return self.encode_embedded(feature, ctx, quant_step)
 
 
 class Decoder(CkptModule):
@@ -220,9 +223,11 @@ class ReconGeneration(CkptModule):
         )
         self.head = DMCConv2d(mid_ch, out_ch, 1, **conv_args)
 
+    def forward_features(self, x, quant_step):
+        return self.conv(x) * quant_step
+
     def internal_forward(self, x, quant_step):
-        out = self.conv(x)
-        out = out * quant_step
+        out = self.forward_features(x, quant_step)
         out = self.head(out)
         out = F.pixel_shuffle(out, self.pixel_shuffle_factor)
         return out
@@ -716,8 +721,11 @@ class DMC(CompressionModel):
         x_hat = self.get_recon(feature, q_index) if get_recon else None
         return x_hat, feature, memory
 
-    def compress_core(self, x, dpb, q_index, fa_idx=None, do_shift_qp=True, get_recon=True) -> dict[str, Any]:
-        x = self.shift_input(x)
+    def compress_core(
+        self, x, dpb, q_index, fa_idx=None, do_shift_qp=True, get_recon=True, *, encoder_fn=None
+    ) -> dict[str, Any]:
+        if encoder_fn is None:
+            x = self.shift_input(x)
 
         if do_shift_qp:
             assert fa_idx is not None, "fa_idx must be provided when do_shift_qp is True"
@@ -729,7 +737,7 @@ class DMC(CompressionModel):
 
         ctx, ctx_t, memory = self.context_generation(dpb, q_feature)
 
-        y = self.encoder(x, ctx, q_encoder)
+        y = encoder_fn(x, ctx, q_encoder) if encoder_fn is not None else self.encoder(x, ctx, q_encoder)
 
         hyper_inp, slice_shape = self.pad_for_y(y, z_factor=self.z_downscale_factor)
 

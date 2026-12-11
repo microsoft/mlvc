@@ -23,6 +23,7 @@ from ..types import (
     ExporterParams,
     FrameLoopParams,
     FrameLoopSummary,
+    ImageFormat,
     ModelData,
     ModelFieldMetadata,
     ModelPartId,
@@ -71,9 +72,12 @@ class BaseExporter(ABC):
     ) -> None:
         if q_index_list is None:
             q_index_list = [21, 63]
+        if split_model.image_format == ImageFormat.NV12 and image_layout != TensorLayout.NCHW:
+            raise ValueError("NV12 image format only supports NCHW image layout")
         print(
             f"Exporting model type: {model_type.value}, target device: {target_device.value}, precision: "
-            f"{precision.value}, image layout: {image_layout.value}, feature layout: {feature_layout.value}"
+            f"{precision.value}, image format: {split_model.image_format.value}, image layout: {image_layout.value}, "
+            f"feature layout: {feature_layout.value}"
         )
 
         self._model_type = model_type
@@ -117,10 +121,13 @@ class BaseExporter(ABC):
 
         # Model output path
         split_model_params = self._split_model.split_model_params
+        target_dir = f"{self._model_type.value}-{self._target_device.value}"
+        if split_model_params.image_format != ImageFormat.YUV444_FP16:
+            target_dir += f"-{split_model_params.image_format.value}"
         model_path = (
             Path(self._output_path)
             / output_name
-            / f"{self._model_type.value}-{self._target_device.value}"
+            / target_dir
             / f"{split_model_params.model_width}x{split_model_params.model_height}"
         )
         if self._skip_if_exists and (model_path / "metadata.json").exists():

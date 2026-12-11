@@ -18,6 +18,10 @@ from .video_reader import YUVReader
 
 __all__ = ["FrameReaderModelAdapter", "FrameReaderModelFactory"]
 
+# Raw elementary streams have no container timestamps; ffprobe invents 25 fps for them.
+_RAW_STREAM_FORMATS = frozenset({"264", "265", "h264", "h265", "hevc", "avc"})
+_RAW_FFPROBE_FORMATS = frozenset({"h264", "hevc"})
+
 
 class FrameReaderModelAdapter(torch.nn.Module):
     def __init__(
@@ -36,8 +40,9 @@ class FrameReaderModelAdapter(torch.nn.Module):
         self.width, self.height = width, height
 
         if stream_format != "yuv":
-            s_width, s_height, n_frames, s_bits, self.frame_rate = self._get_stream_info(streamname, bits is None)
+            s_width, s_height, n_frames, s_bits, frame_rate = self._get_stream_info(streamname, bits is None)
             self.frame_count = n_frames
+            self.frame_rate = None if stream_format.lower() in _RAW_STREAM_FORMATS else frame_rate
             if width != s_width or height != s_height:
                 raise ValueError(f"{streamname}: frame size mismatch: {s_width}x{s_height}, expected {width}x{height}")
             if bits is None:
@@ -50,9 +55,11 @@ class FrameReaderModelAdapter(torch.nn.Module):
             raise ValueError("No bits information is provided")
 
         if stream_format != "yuv":
-            self.reader = FfmpegIterator(streamname, width=width, height=height, dst_format="420").__next__
+            self._stream = FfmpegIterator(streamname, width=width, height=height, dst_format="420")
+            self.reader = self._stream.__next__
         elif stream_format == "yuv":
-            self.reader = YUVReader(streamname, width=width, height=height).read_one_frame
+            self._stream = YUVReader(streamname, width=width, height=height)
+            self.reader = self._stream.read_one_frame
         else:
             raise ValueError(f"Unsupported stream format: {stream_format}")
 
@@ -65,40 +72,57 @@ class FrameReaderModelAdapter(torch.nn.Module):
 
     @staticmethod
     def _get_stream_info(streamname, return_bits: bool):
-        cmd = [
-            "ffprobe",
-            "-print_format",
-            "json",
-            "-strict",
-            "-2",
-            "-select_streams",
-            "v",
-            "-show_streams",
-        ]
-        if return_bits:
-            cmd.append("-show_frames")
-        cmd.append(streamname)
+        def run_ffprobe(*extra_args: str) -> bytes:
+            cmd = [
+                "ffprobe",
+                "-print_format",
+                "json",
+                "-strict",
+                "-2",
+                "-select_streams",
+                "v",
+                "-show_streams",
+                "-show_format",
+                *extra_args,
+                streamname,
+            ]
+            rc = subprocess.run(cmd, capture_output=True, check=False)
+            if rc.returncode != 0:
+                if rc.stderr is not None and len(rc.stderr) > 0:
+                    error = ":\n" + rc.stderr.decode(encoding="utf-8", errors="ignore")
+                else:
+                    error = ""
+                raise ValueError(f"{streamname}: error running ffprobe, rc={rc.returncode}{error}")
+            return rc.stdout
 
-        rc = subprocess.run(cmd, capture_output=True, check=False)
-        if rc.returncode != 0:
-            if rc.stderr is not None and len(rc.stderr) > 0:
-                error = ":\n" + rc.stderr.decode(encoding="utf-8", errors="ignore")
-            else:
-                error = ""
-
-            raise ValueError(f"{streamname}: error running ffprobe, rc={rc.returncode}{error}")
+        def parse_json(stdout: bytes) -> dict[str, Any]:
+            try:
+                return json.loads(stdout.decode(encoding="utf-8"))
+            except Exception as e:
+                raise ValueError(f"{streamname}: invalid ffprobe output") from e
 
         def to_int(v):
             if isinstance(v, str):
                 v = int(v)
             return v
 
+        info = parse_json(run_ffprobe("-show_frames") if return_bits else run_ffprobe())
+        counted_stdout: bytes | None = None
         try:
-            info = json.loads(rc.stdout.decode(encoding="utf-8"))
             stream_info = info["streams"][0]
+            raw_nb_frames = stream_info.get("nb_read_frames" if return_bits else "nb_frames")
+        except Exception as e:
+            raise ValueError(f"{streamname}: invalid ffprobe output") from e
+
+        if not return_bits and (raw_nb_frames is None or raw_nb_frames == "N/A"):
+            counted_stdout = run_ffprobe("-count_frames")
+
+        try:
             width = to_int(stream_info["width"])
             height = to_int(stream_info["height"])
-            n_frames = to_int(stream_info["nb_read_frames" if return_bits else "nb_frames"])
+            if counted_stdout is not None:
+                raw_nb_frames = parse_json(counted_stdout)["streams"][0]["nb_read_frames"]
+            n_frames = to_int(raw_nb_frames)
 
             bits = None
             if return_bits:
@@ -112,7 +136,8 @@ class FrameReaderModelAdapter(torch.nn.Module):
 
                 bits = torch.tensor(bits, dtype=torch.float64)
 
-            rate = stream_info.get("avg_frame_rate")
+            format_name = info.get("format", {}).get("format_name", "")
+            rate = None if format_name in _RAW_FFPROBE_FORMATS else stream_info.get("avg_frame_rate")
             frame_rate = None
             if rate is not None and rate != "0/0":
                 try:
@@ -129,8 +154,12 @@ class FrameReaderModelAdapter(torch.nn.Module):
         _ = kwargs
 
         frame_index = self.frame_index
-        result = self.reader()
-        assert result is not None
+        try:
+            result = self.reader()
+        except StopIteration:
+            result = None
+        if result is None or result[0] is None or result[1] is None:
+            raise EOFError(f"{self.streamname}: decoded clip ends after {frame_index} frames")
         y, uv = result
         self.frame_index = frame_index + 1
 
@@ -143,6 +172,9 @@ class FrameReaderModelAdapter(torch.nn.Module):
         yuv = torch.nn.functional.pad(yuv, (0, x.shape[-1] - yuv.shape[-1], 0, x.shape[-2] - yuv.shape[-2]))
 
         return {"bits": self.bits[frame_index][None, ...], "x_hat": yuv, "dpb": {}}
+
+    def close(self):
+        self._stream.close()
 
 
 class FrameReaderModelFactory:
@@ -173,6 +205,11 @@ class FrameReaderModelFactory:
 
         return "".join(x for x in m.groups() if x) or m.group(0)
 
+    @staticmethod
+    def _normalize_qp_desc(qp_desc: str) -> str:
+        # "qp=22" and "q_index=22" are the same q-point as "22".
+        return re.sub(r"^(?:qp|q_index)=", "", qp_desc)
+
     def _process_dataset(self, metrics: dict[str, Any]):
         return {self._normalize_seq_id(n): self._process_seq(n, v) for n, v in metrics.items()}
 
@@ -185,11 +222,13 @@ class FrameReaderModelFactory:
         if isinstance(p_frame_q_index, int) and p_frame_q_index == metrics.get("i_frame_q_index"):
             # normalize qp description
             qp = str(p_frame_q_index)
+        else:
+            qp = FrameReaderModelFactory._normalize_qp_desc(qp)
 
         n_pixels = metrics["frame_pixel_num"]
         return qp, torch.tensor(metrics["frame_bpp"], dtype=torch.float64) * n_pixels
 
-    def __call__(self, task: EncoderTestTask):
+    def _resolve_stream(self, task: EncoderTestTask) -> tuple[str, torch.Tensor | None]:
         assert len(task.q_points) == 1
         qp_desc = task.q_points[0].qp_desc
 
@@ -197,15 +236,23 @@ class FrameReaderModelFactory:
         if self.metrics is not None:
             seq_info = self.metrics[task.dataset_name][seq_id]
             seq_id = os.path.splitext(seq_info["seq_id"])[0]
-            bits = seq_info["bits"][qp_desc]
+            bits = seq_info["bits"][self._normalize_qp_desc(qp_desc)]
         else:
             bits = None
 
         target_id = os.path.splitext(task.seq_name)[0]
-        streamname = self.clip_filename_format.format(
-            sequence_id=seq_id, target_id=target_id, qp=qp_desc, ext="." + self.clip_format
-        )
-        streamname = os.path.join(self.clip_folder, task.dataset_name, streamname)
+        fields = {"sequence_id": seq_id, "target_id": target_id, "qp": qp_desc, "ext": "." + self.clip_format}
+        if qp_desc.startswith("bitrate_kbps="):
+            fields["kbps"] = qp_desc.removeprefix("bitrate_kbps=")  # e.g. "{sequence_id}_{kbps}kbps{ext}"
+        streamname = self.clip_filename_format.format(**fields)
+        return os.path.join(self.clip_folder, task.dataset_name, streamname), bits
+
+    def stream_path(self, task: EncoderTestTask) -> str:
+        path = self._resolve_stream(task)[0]
+        return path if self.clip_format != "yuv" or path.endswith(".yuv") else path + ".yuv"
+
+    def __call__(self, task: EncoderTestTask):
+        streamname, bits = self._resolve_stream(task)
         return FrameReaderModelAdapter(
             streamname,
             width=task.src_width,

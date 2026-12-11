@@ -50,7 +50,7 @@ from .common import (
     sync_random_seed,
     write_epoch_marker,
 )
-from .encoder_tester import EncoderTestParams, run_encoder_test
+from .encoder_tester import EncoderTester, EncoderTestParams, run_encoder_test
 from .lr_policy import LRPolicy, create_lr_policy
 from .mount_point import MountPointResolver
 from .profiling import summarize_model_layers
@@ -596,6 +596,41 @@ class BaseApp(abc.ABC):
             op.wait()
 
         return tuple(result)
+
+    def _prepare_decoder_params(self, testset_name: str, config: Mapping[str, Any], params: EncoderTestParams) -> None:
+        decoder_config = config.get("decoder_metrics")
+        if decoder_config is not None and not isinstance(decoder_config, Mapping):
+            raise ValueError(f"{testset_name}: decoder_metrics must be a YAML object")
+
+        if (
+            params.decoder_folder_path
+            and decoder_config is not None
+            and decoder_config.get("name")
+            and not params.verbose_json
+        ):
+            raise ValueError(f"{testset_name}: decoder_metrics requires verbose_json: true")
+
+        if params.decoder_upscaler is not None and (
+            not params.decoder_folder_path or decoder_config is None or not decoder_config.get("config")
+        ):
+            raise ValueError(f"{testset_name}: decoder_upscaler needs decoder_folder and decoder_metrics.config")
+
+        if (
+            not params.decoder_folder_path
+            or decoder_config is None
+            or not decoder_config.get("config")
+            or not (decoder_config.get("name") or params.decoder_upscaler)
+        ):
+            return
+
+        source_path = self.resolve_path(config["config"], default_source=".")
+        reference_path = self.resolve_path(decoder_config["config"], default_source=".")
+        source = EncoderTester.load_testset_description(source_path)
+        reference = EncoderTester.load_testset_description(reference_path)
+        EncoderTester.validate_color_ranges(source, reference, source_path, reference_path)
+
+        if params.decoder_upscaler is not None:
+            params.decoder_size = EncoderTester.get_single_resolution(reference, testset_name)
 
     @abc.abstractmethod
     def run(self):
@@ -1963,6 +1998,7 @@ class BaseTrainVideoApp(BaseTrainApp, abc.ABC):
             use_decoder=config.get("use_decoder", False),
             decoder_format=config.get("decoder_format"),
             decoder_compression_options=config.get("decoder_compression_options"),
+            decoder_upscaler=config.get("decoder_upscaler") or None,
             lr_model_data_path=self.resolve_path(config.get("lr_model_data_path"), default_source="data_mount"),
             precomputed_masks_path=self.resolve_path(config.get("precomputed_masks_path"), default_source="data_mount"),
             use_i_frame_model=use_i_frame_model,
@@ -1980,6 +2016,7 @@ class BaseTrainVideoApp(BaseTrainApp, abc.ABC):
             calc_ane_divergence=config.get("calc_ane_divergence", False),
             ane_exact_conv=config.get("ane_exact_conv", False),
         )
+        self._prepare_decoder_params(testset_name, config, params)
 
         if params.use_i_frame_model:
             # instantiate i_frame_model

@@ -19,6 +19,7 @@ from ..types import (
     ConversionMetadata,
     DecoderOutput,
     EncoderOutput,
+    ImageFormat,
     ModelFieldMetadata,
     ModelParams,
     ModelPartId,
@@ -223,6 +224,8 @@ class BaseReferenceManagerGrayFrame(BaseReferenceManager):
 
 
 class BaseSplitModel(ABC):
+    SUPPORTED_IMAGE_FORMATS: tuple[ImageFormat, ...] = (ImageFormat.YUV444_FP16,)
+
     def __init__(
         self,
         *,
@@ -232,13 +235,20 @@ class BaseSplitModel(ABC):
         runtime_params: RuntimeParams,
         model_width: int,
         model_height: int,
+        image_format: ImageFormat = ImageFormat.YUV444_FP16,
         scale_decoder: BaseScaleDecoder | None = None,
         conversion_metadata: ConversionMetadata | None = None,
     ):
+        image_format = ImageFormat(image_format)
+        if image_format not in self.SUPPORTED_IMAGE_FORMATS:
+            raise ValueError(f"Split model {split_type!r} does not support image format {image_format.value!r}")
+        if image_format == ImageFormat.NV12 and full_model.model_params.pixel_range != 1.0:
+            raise ValueError("NV12 image format requires pixel_range == 1.0")
         self._split_model_params = SplitModelParams(
             split_type=split_type,
             model_width=model_width,
             model_height=model_height,
+            image_format=image_format,
             extra_params={},
         )
         self._full_model = full_model
@@ -358,9 +368,15 @@ class BaseSplitModel(ABC):
         elif padding_direction == PaddingDirection.BOTH:
             start_w = pad_w // 2
             start_h = pad_h // 2
+            if self.image_format == ImageFormat.NV12:
+                start_w &= ~1
+                start_h &= ~1
             padding = (start_w, pad_w - start_w, start_h, pad_h - start_h, not fits_natively)
         else:
             raise NotImplementedError(f"Unsupported padding direction: {self._padding_direction}")
+
+        if self.image_format == ImageFormat.NV12 and any(p < 0 or p % 2 != 0 for p in padding[:4]):
+            raise ValueError(f"NV12 image format requires even padding, got {padding[:4]}")
 
         if padding_mode == PaddingMode.HYBRID:
             edge_padding = 8
@@ -414,6 +430,16 @@ class BaseSplitModel(ABC):
         # Scale to pixel range
         x *= self._full_model.model_params.pixel_range
 
+        if self.image_format == ImageFormat.NV12:
+            y, u, v = yuv_444_to_420(x)
+            y_u8 = np.clip(np.floor(y * 255.0 + 0.5), 0.0, 255.0).astype(np.uint8)
+            uv_u8 = np.clip(np.floor(np.stack([u, v], axis=-1) * 255.0 + 0.5), 0.0, 255.0).astype(np.uint8)
+            x = np.ascontiguousarray(
+                np.concatenate([y_u8, uv_u8.reshape(model_height // 2, model_width)], axis=0)[
+                    np.newaxis, np.newaxis, :, :
+                ]
+            )
+
         yuv420_output = (
             yuv420[0].astype(np.float32, copy=False)[np.newaxis, ...],
             yuv420[1][0:1].astype(np.float32, copy=False)[np.newaxis, ...],
@@ -427,6 +453,38 @@ class BaseSplitModel(ABC):
 
         # Remove padding
         pad_left, pad_right, pad_top, pad_bottom, rotated = padding
+        if self.image_format == ImageFormat.NV12:
+            if x_hat.dtype != np.uint8:
+                raise ValueError(f"NV12 output requires uint8 tensor, got {x_hat.dtype}")
+            if (
+                x_hat.ndim != 4
+                or x_hat.shape[:2] != (1, 1)
+                or x_hat.shape[2] <= 0
+                or x_hat.shape[2] % 3 != 0
+                or x_hat.shape[3] <= 0
+                or x_hat.shape[3] % 2 != 0
+            ):
+                raise ValueError(f"NV12 output requires [1, 1, 3*H/2, even W] tensor, got {x_hat.shape}")
+            if any(p < 0 or p % 2 != 0 for p in (pad_left, pad_right, pad_top, pad_bottom)):
+                raise ValueError(f"Invalid NV12 padding {padding[:4]}")
+            buf = x_hat[0, 0]
+            model_height = buf.shape[0] * 2 // 3
+            model_width = buf.shape[1]
+            height = model_height - pad_top - pad_bottom
+            width = model_width - pad_left - pad_right
+            if height <= 0 or width <= 0:
+                raise ValueError(f"Invalid NV12 padding {padding[:4]} for {model_width}x{model_height}")
+            y = buf[pad_top : pad_top + height, pad_left : pad_left + width].astype(np.float32) / 255.0
+            uv = buf[model_height:].reshape(model_height // 2, model_width // 2, 2)
+            uv = (
+                uv[pad_top // 2 : (pad_top + height) // 2, pad_left // 2 : (pad_left + width) // 2].astype(np.float32)
+                / 255.0
+            )
+            u, v = uv[..., 0], uv[..., 1]
+            if rotated:
+                y, u, v = y.T, u.T, v.T
+            return y, u, v
+
         height = x_hat.shape[-2] - pad_top - pad_bottom
         width = x_hat.shape[-1] - pad_left - pad_right
         yuv444 = x_hat[..., pad_top : pad_top + height, pad_left : pad_left + width]
@@ -484,6 +542,10 @@ class BaseSplitModel(ABC):
     @property
     def conversion_metadata(self) -> ConversionMetadata | None:
         return self._conversion_metadata
+
+    @property
+    def image_format(self) -> ImageFormat:
+        return self._split_model_params.image_format
 
     @property
     def model_type(self) -> ModelType:

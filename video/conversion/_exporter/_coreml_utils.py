@@ -1,12 +1,455 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
+import coremltools as ct
 import numpy as np
-from coremltools.converters.mil.mil import Builder as mb
+from coremltools.converters.mil.mil import Builder as mb, types as mil_types
 from coremltools.converters.mil.mil.passes.graph_pass import AbstractGraphPass
 from coremltools.converters.mil.mil.passes.helper import block_context_manager
 from coremltools.converters.mil.mil.passes.pass_registry import register_pass
 from coremltools.converters.mil.mil.scope import ScopeInfo, ScopeSource
+
+
+def _clone_scopes(op) -> list[ScopeInfo]:
+    return [ScopeInfo(source=s, data=d) for s, d in op.scopes.items() if s != ScopeSource.COREMLTOOLS_GRAPH_PASS]
+
+
+def _is_scalar_close(var, target: float, *, rtol: float = 1e-5, atol: float = 1e-8) -> bool:
+    return (
+        var is not None
+        and var.val is not None
+        and np.size(var.val) == 1
+        and bool(np.isclose(var.val, target, rtol=rtol, atol=atol))
+    )
+
+
+def _has_single_consumer(op) -> bool:
+    return len(op.outputs) == 1 and len(op.outputs[0].child_ops) == 1
+
+
+@register_pass(namespace="mlvc", override=True)
+class optimize_nv12_io(AbstractGraphPass):
+    """Optimize NV12 uint8 ImageType boundaries for CoreML/ANE.
+
+    - Encoder: replace full-res `sub(128) -> mul(1/255) -> split -> pixel_unshuffle /
+      UV transpose + pixel_unshuffle` with a single `pixel_unshuffle(blocksize)` on
+      packed NV12, low-res UV unpacking + offline conv weight permutation, and low-res
+      `sub(128) -> mul(1/256)` with `256/255` folded into `conv.weight` in FP64, then
+      fuse `nv12_stem.conv -> concat -> conv` when linear.
+    - Decoder: strip trailing integer cast (lowered from PyTorch `.to(uint8)`) and
+      redundant `round -> clip(0, 255)` (CoreML `ImageType(GRAYSCALE)` natively rounds
+      half-up and clamps to `[0, 255]`). When `H % (2 * blocksize) == 0`, fold
+      `mul(255) -> add(128)` into `y_head`/`uv_head`, pack UV via a strided `(2, 1)`
+      conv, and run a single `pixel_shuffle(bs)`.
+    """
+
+    def apply(self, prog):
+        for f in prog.functions.values():
+            self._apply_in_block(f)
+
+    @block_context_manager
+    def _apply_in_block(self, block):
+        self._optimize_decoder_outputs(block)
+        self._optimize_encoder_inputs(block)
+
+    @staticmethod
+    def _optimize_decoder_outputs(block):
+        output_types = getattr(block, "output_types", None) or []
+        for out_var, out_type in zip(list(block.outputs), output_types):
+            if not isinstance(out_type, ct.ImageType):
+                continue
+
+            ops_to_remove = []
+            cur = out_var
+            if (
+                cur.op is not None
+                and cur.op.op_type == "cast"
+                and mil_types.is_int(cur.dtype)
+                and mil_types.is_float(cur.op.x.dtype)
+            ):
+                ops_to_remove.append(cur.op)
+                cur = cur.op.x
+
+            if mil_types.is_int(cur.dtype):
+                raise ValueError(f"CoreML ImageType output '{out_type.name}' has unsupported integer dtype {cur.dtype}")
+
+            folded = optimize_nv12_io._try_rewrite_nv12_head(cur)
+            if folded is not None:
+                nv12_var, extra_ops = folded
+                ops_to_remove.extend(extra_ops)
+                cur = nv12_var
+
+            if cur is not out_var:
+                block.replace_block_output_var(old_var=out_var, new_var=cur)
+                for op in ops_to_remove:
+                    if all(len(o.child_ops) == 0 for o in op.outputs):
+                        block.remove_ops([op])
+
+    @staticmethod
+    def _try_rewrite_nv12_head(var):
+        clip_op = var.op
+        if not (
+            clip_op is not None
+            and clip_op.op_type == "clip"
+            and _is_scalar_close(clip_op.alpha, 0.0)
+            and _is_scalar_close(clip_op.beta, 255.0)
+        ):
+            return None
+
+        round_op = clip_op.x.op
+        if round_op is None or round_op.op_type != "round" or not _has_single_consumer(round_op):
+            return None
+
+        add_op = round_op.x.op
+        if add_op is None or add_op.op_type != "add" or not _has_single_consumer(add_op):
+            return None
+
+        if _is_scalar_close(add_op.y, 128.0):
+            mul_var = add_op.x
+        elif _is_scalar_close(add_op.x, 128.0):
+            mul_var = add_op.y
+        else:
+            return None
+
+        mul_op = mul_var.op
+        if mul_op is None or mul_op.op_type != "mul" or not _has_single_consumer(mul_op):
+            return None
+        if _is_scalar_close(mul_op.y, 255.0):
+            nv12_var = mul_op.x
+        elif _is_scalar_close(mul_op.x, 255.0):
+            nv12_var = mul_op.y
+        else:
+            return None
+
+        concat_op = nv12_var.op
+        if (
+            concat_op is None
+            or concat_op.op_type != "concat"
+            or len(concat_op.values) != 2
+            or not _has_single_consumer(concat_op)
+        ):
+            return None
+
+        ps_y = concat_op.values[0].op
+        conv_y = (
+            ps_y.x.op if ps_y is not None and ps_y.op_type == "pixel_shuffle" and _has_single_consumer(ps_y) else None
+        )
+
+        rs_uv = concat_op.values[1].op
+        tr_uv = rs_uv.x.op if rs_uv is not None and rs_uv.op_type == "reshape" and _has_single_consumer(rs_uv) else None
+        ps_uv = (
+            tr_uv.x.op if tr_uv is not None and tr_uv.op_type == "transpose" and _has_single_consumer(tr_uv) else None
+        )
+        conv_uv = (
+            ps_uv.x.op
+            if ps_uv is not None and ps_uv.op_type == "pixel_shuffle" and _has_single_consumer(ps_uv)
+            else None
+        )
+
+        if not (
+            conv_y is not None
+            and conv_y.op_type == "conv"
+            and _has_single_consumer(conv_y)
+            and conv_uv is not None
+            and conv_uv.op_type == "conv"
+            and _has_single_consumer(conv_uv)
+            and conv_uv is not conv_y
+        ):
+            return None
+
+        assert ps_y is not None and ps_uv is not None
+        bs = int(ps_y.upscale_factor.val)
+        y_h = int(concat_op.values[0].shape[2])
+        y_w = int(concat_op.values[0].shape[3])
+        fp16_max = float(np.finfo(np.float16).max)
+
+        # When H % (2 * bs) == 0, fold mul(255)+add(128) into y_head/uv_head, pack UV via
+        # a block-diagonal (2, 1) strided conv, and run a single pixel_shuffle(bs).
+        if (
+            bs % 2 == 0
+            and int(ps_uv.upscale_factor.val) == bs // 2
+            and y_h % (2 * bs) == 0
+            and y_w % bs == 0
+            and (conv_y.groups is None or conv_y.groups.val == 1)
+            and (conv_uv.groups is None or conv_uv.groups.val == 1)
+            and conv_y.weight.val is not None
+            and conv_y.bias is not None
+            and conv_y.bias.val is not None
+            and conv_uv.weight.val is not None
+            and conv_uv.weight.val.shape[2:] == (1, 1)
+            and conv_uv.bias is not None
+            and conv_uv.bias.val is not None
+        ):
+            uv_bs = bs // 2
+            perm = [c * uv_bs * uv_bs + dy * uv_bs + ux for dy in range(uv_bs) for ux in range(uv_bs) for c in range(2)]
+            w_y = conv_y.weight.val.astype(np.float64) * 255.0
+            b_y = conv_y.bias.val.astype(np.float64) * 255.0 + 128.0
+            w_uv = conv_uv.weight.val[perm].astype(np.float64) * 255.0
+            b_uv = conv_uv.bias.val[perm].astype(np.float64) * 255.0 + 128.0
+            if max(float(np.abs(t).max()) for t in (w_y, b_y, w_uv, b_uv)) < fp16_max:
+                c_uv, c_in = w_uv.shape[0], w_uv.shape[1]
+                w_uv_2x1 = np.zeros((2 * c_uv, c_in, 2, 1), dtype=conv_uv.weight.val.dtype)
+                w_uv_2x1[:c_uv, :, 0, 0] = w_uv[:, :, 0, 0].astype(conv_uv.weight.val.dtype)
+                w_uv_2x1[c_uv:, :, 1, 0] = w_uv[:, :, 0, 0].astype(conv_uv.weight.val.dtype)
+                b_uv_2x1 = np.concatenate([b_uv, b_uv], axis=0).astype(conv_uv.bias.val.dtype)
+
+                with mb.scope(*_clone_scopes(conv_y)):  # ty: ignore[invalid-argument-type]
+                    w_y_c = mb.const(
+                        val=w_y.astype(conv_y.weight.val.dtype), before_op=conv_y, name=f"{conv_y.name}_w255"
+                    )
+                    b_y_c = mb.const(
+                        val=b_y.astype(conv_y.bias.val.dtype), before_op=conv_y, name=f"{conv_y.name}_b255"
+                    )
+                conv_y.set_inputs(weight=w_y_c, bias=b_y_c)
+
+                with mb.scope(*_clone_scopes(conv_uv)):  # ty: ignore[invalid-argument-type]
+                    uv_packed = mb.conv(
+                        x=conv_uv.x,
+                        weight=w_uv_2x1,
+                        bias=b_uv_2x1,
+                        strides=np.array([2, 1], dtype=np.int32),
+                        pad_type="valid",
+                        before_op=concat_op,
+                        name=f"{conv_uv.name}_nv12_conv2x1",
+                    )
+                    cat_low = mb.concat(
+                        values=(conv_y.outputs[0], uv_packed),
+                        axis=2,
+                        before_op=concat_op,
+                        name=f"{concat_op.name}_lowres",
+                    )
+                    out_nv12 = mb.pixel_shuffle(
+                        x=cat_low,
+                        upscale_factor=np.int32(bs),
+                        before_op=concat_op,
+                        name=f"{concat_op.name}_shuf",
+                    )
+                return out_nv12, [clip_op, round_op, add_op, mul_op, concat_op, rs_uv, tr_uv, ps_uv, ps_y, conv_uv]
+
+        # Fallback: keep mul(255) -> add(128), only strip round -> clip -> cast.
+        return round_op.x, [clip_op, round_op]
+
+    @staticmethod
+    def _optimize_encoder_inputs(block):
+        input_types = getattr(block, "input_types", None) or []
+        image_input_names = {t.name for t in input_types if isinstance(t, ct.ImageType)}
+        for name, inp_var in block.inputs.items():
+            if name not in image_input_names:
+                continue
+
+            cur = inp_var
+            while len(cur.child_ops) == 1 and next(iter(cur.child_ops)).op_type == "cast":
+                cur = next(iter(cur.child_ops)).outputs[0]
+            if len(cur.child_ops) != 1:
+                continue
+
+            sub_op = next(iter(cur.child_ops))
+            if sub_op.op_type != "sub" or not _has_single_consumer(sub_op) or not _is_scalar_close(sub_op.y, 128.0):
+                continue
+
+            mul_op = next(iter(sub_op.outputs[0].child_ops))
+            if mul_op.op_type != "mul" or not _has_single_consumer(mul_op):
+                continue
+            scale_const = mul_op.y if mul_op.y.val is not None else mul_op.x
+            if not _is_scalar_close(scale_const, 1.0 / 255.0, rtol=1e-3):
+                continue
+
+            split_op = next(iter(mul_op.outputs[0].child_ops))
+            if split_op.op_type != "split" or len(split_op.outputs) != 2:
+                continue
+
+            y_unshuf = next(iter(split_op.outputs[0].child_ops)) if len(split_op.outputs[0].child_ops) == 1 else None
+            rs_uv = next(iter(split_op.outputs[1].child_ops)) if len(split_op.outputs[1].child_ops) == 1 else None
+            tr_uv = (
+                next(iter(rs_uv.outputs[0].child_ops))
+                if rs_uv is not None and rs_uv.op_type == "reshape" and _has_single_consumer(rs_uv)
+                else None
+            )
+            uv_unshuf = (
+                next(iter(tr_uv.outputs[0].child_ops))
+                if tr_uv is not None and tr_uv.op_type == "transpose" and _has_single_consumer(tr_uv)
+                else None
+            )
+            if not (
+                y_unshuf is not None
+                and y_unshuf.op_type == "pixel_unshuffle"
+                and _has_single_consumer(y_unshuf)
+                and uv_unshuf is not None
+                and uv_unshuf.op_type == "pixel_unshuffle"
+                and _has_single_consumer(uv_unshuf)
+            ):
+                continue
+
+            cat_op = next(iter(y_unshuf.outputs[0].child_ops))
+            if (
+                cat_op is not next(iter(uv_unshuf.outputs[0].child_ops))
+                or cat_op.op_type != "concat"
+                or len(cat_op.values) != 2
+                or cat_op.values[0] is not y_unshuf.outputs[0]
+                or cat_op.values[1] is not uv_unshuf.outputs[0]
+                or not _has_single_consumer(cat_op)
+            ):
+                continue
+
+            conv_op = next(iter(cat_op.outputs[0].child_ops))
+            if conv_op.op_type != "conv":
+                continue
+
+            bs = int(y_unshuf.downscale_factor.val)
+            y_h = int(split_op.outputs[0].shape[2])
+            y_w = int(split_op.outputs[0].shape[3])
+            has_const_weight = conv_op.weight.val is not None
+            fp16_max = float(np.finfo(np.float16).max)
+
+            if not (
+                has_const_weight
+                and (conv_op.groups is None or conv_op.groups.val == 1)
+                and bs % 2 == 0
+                and int(uv_unshuf.downscale_factor.val) == bs // 2
+                and y_h % (2 * bs) == 0
+                and y_w % bs == 0
+            ):
+                continue
+
+            uv_bs = bs // 2
+            uv_ch = 2 * uv_bs * uv_bs
+            y_ch = bs * bs
+            w_orig = conv_op.weight.val.astype(np.float64)
+            w_uv_new = np.empty_like(w_orig[:, y_ch:])
+            for c in range(2):
+                for dy in range(uv_bs):
+                    for ux in range(uv_bs):
+                        old_idx = c * uv_bs * uv_bs + dy * uv_bs + ux
+                        new_idx = dy * bs + 2 * ux + c
+                        w_uv_new[:, new_idx] = w_orig[:, y_ch + old_idx]
+            w_scaled = np.concatenate([w_orig[:, :y_ch], w_uv_new], axis=1) * (256.0 / 255.0)
+            if float(np.abs(w_scaled).max()) >= fp16_max:
+                continue
+
+            with mb.scope(*_clone_scopes(conv_op)):  # ty: ignore[invalid-argument-type]
+                u = mb.pixel_unshuffle(
+                    x=cur,
+                    downscale_factor=np.uint32(bs),
+                    before_op=conv_op,
+                    name=f"{conv_op.name}_nv12_unshuf",
+                )
+                y_new, uv_blk = mb.split(
+                    x=u,
+                    split_sizes=np.array([y_h // bs, y_h // (2 * bs)], dtype=np.int32),
+                    axis=2,
+                    before_op=conv_op,
+                    name=f"{conv_op.name}_nv12_split",
+                )
+                uv_r1 = mb.reshape(
+                    x=uv_blk,
+                    shape=np.array([1, 2, uv_ch, y_h // (2 * bs), y_w // bs], dtype=np.int32),
+                    before_op=conv_op,
+                    name=f"{conv_op.name}_nv12_uv_r1",
+                )
+                uv_t = mb.transpose(
+                    x=uv_r1,
+                    perm=np.array([0, 2, 3, 1, 4], dtype=np.int32),
+                    before_op=conv_op,
+                    name=f"{conv_op.name}_nv12_uv_t",
+                )
+                uv_r2 = mb.reshape(
+                    x=uv_t,
+                    shape=np.array([1, uv_ch, y_h // bs, y_w // bs], dtype=np.int32),
+                    before_op=conv_op,
+                    name=f"{conv_op.name}_nv12_uv_r2",
+                )
+                cat_new = mb.concat(
+                    values=(y_new, uv_r2),
+                    axis=1,
+                    before_op=conv_op,
+                    name=f"{conv_op.name}_nv12_cat",
+                )
+                centered = mb.sub(
+                    x=cat_new,
+                    y=np.float32(128.0),
+                    before_op=conv_op,
+                    name=f"{conv_op.name}_nv12_sub128",
+                )
+                scaled = mb.mul(
+                    x=centered,
+                    y=np.float32(1.0 / 256.0),
+                    before_op=conv_op,
+                    name=f"{conv_op.name}_nv12_scale",
+                )
+                w_const = mb.const(
+                    val=w_scaled.astype(conv_op.weight.val.dtype),
+                    before_op=conv_op,
+                    name=f"{conv_op.name}_w_256",
+                )
+            conv_op.set_inputs(x=scaled, weight=w_const)
+            block.remove_ops([cat_op, uv_unshuf, tr_uv, rs_uv, y_unshuf, split_op, mul_op, sub_op])
+            optimize_nv12_io._try_fuse_stem_concat_conv(block, conv_op)
+
+    @staticmethod
+    def _try_fuse_stem_concat_conv(block, conv1):
+        """Fuse `nv12_stem.conv (1x1) -> concat(axis=1) -> conv2 (1x1)` in FP64."""
+        if (
+            not _has_single_consumer(conv1)
+            or conv1.weight.val is None
+            or conv1.weight.val.shape[2:] != (1, 1)
+            or (conv1.groups is not None and conv1.groups.val != 1)
+        ):
+            return
+        cat_op = next(iter(conv1.outputs[0].child_ops))
+        if (
+            cat_op.op_type != "concat"
+            or cat_op.axis.val != 1
+            or len(cat_op.values) != 2
+            or not _has_single_consumer(cat_op)
+        ):
+            return
+        if cat_op.values[0] is not conv1.outputs[0]:
+            return
+        conv2 = next(iter(cat_op.outputs[0].child_ops))
+        if (
+            conv2.op_type != "conv"
+            or conv2.weight.val is None
+            or conv2.weight.val.shape[2:] != (1, 1)
+            or (conv2.groups is not None and conv2.groups.val != 1)
+        ):
+            return
+
+        w1 = conv1.weight.val.astype(np.float64)[:, :, 0, 0]
+        w2 = conv2.weight.val.astype(np.float64)[:, :, 0, 0]
+        c1 = conv1.outputs[0].shape[1]
+        w2_a, w2_b = w2[:, :c1], w2[:, c1:]
+        w_fused = np.concatenate([(w2_a @ w1)[:, :, None, None], w2_b[:, :, None, None]], axis=1)
+        b1 = (
+            conv1.bias.val.astype(np.float64)
+            if conv1.bias is not None and conv1.bias.val is not None
+            else np.zeros(c1, dtype=np.float64)
+        )
+        b2 = (
+            conv2.bias.val.astype(np.float64)
+            if conv2.bias is not None and conv2.bias.val is not None
+            else np.zeros(w2.shape[0], dtype=np.float64)
+        )
+        b_fused = b2 + w2_a @ b1
+        fp16_max = float(np.finfo(np.float16).max)
+        if max(float(np.abs(w_fused).max()), float(np.abs(b_fused).max())) >= fp16_max:
+            return
+
+        with mb.scope(*_clone_scopes(conv2)):  # ty: ignore[invalid-argument-type]
+            new_cat = mb.concat(
+                values=(conv1.x, cat_op.values[1]),
+                axis=np.int32(1),
+                before_op=conv2,
+                name=f"{cat_op.name}_fused",
+            )
+            new_conv = mb.conv(
+                x=new_cat,
+                weight=w_fused.astype(conv2.weight.val.dtype),
+                bias=b_fused.astype(conv2.weight.val.dtype),
+                before_op=conv2,
+                name=f"{conv2.name}_fused",
+            )
+        if block.try_replace_uses_of_var_after_op(anchor_op=conv2, old_var=conv2.outputs[0], new_var=new_conv):
+            block.remove_ops([conv2, cat_op, conv1])
 
 
 @register_pass(namespace="mlvc")

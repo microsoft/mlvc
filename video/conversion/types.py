@@ -94,6 +94,11 @@ class ModelType(str, Enum):
     TORCH = "torch"
 
 
+class ImageFormat(str, Enum):
+    YUV444_FP16 = "yuv444_fp16"
+    NV12 = "nv12"
+
+
 class TensorLayout(str, Enum):
     NCHW = "nchw"
     NHWC = "nhwc"
@@ -192,11 +197,12 @@ class ModelPartId(str, Enum):
 ModelSplitType = str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class SplitModelParams:
     split_type: ModelSplitType
     model_width: int
     model_height: int
+    image_format: ImageFormat = ImageFormat.YUV444_FP16
     extra_params: dict[str, Any]
 
 
@@ -551,8 +557,13 @@ class ModelMetadata:
     ltr_start_idx: int
     ltr_period: int | None
     qp_mapping: list[int] | None
+    image_format: ImageFormat = ImageFormat.YUV444_FP16
     image_layout: TensorLayout = TensorLayout.NCHW
     feature_layout: TensorLayout = TensorLayout.NCHW
+
+    def __post_init__(self) -> None:
+        if self.image_format == ImageFormat.NV12 and self.image_layout != TensorLayout.NCHW:
+            raise ValueError("NV12 image format only supports NCHW image layout")
 
 
 @dataclass(frozen=True)

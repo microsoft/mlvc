@@ -12,7 +12,7 @@ import re
 import shlex
 import time
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import torch
@@ -27,13 +27,25 @@ from ..models.segment import FaRLModel
 from ..transforms.functional import rgb2ycbcr, ycbcr2rgb, yuv_420_to_444, yuv_444_to_420
 from .common import AuxiliaryModels, downsample_mask, dump_json
 from .distributed.operations import run_distributed
+from .fsr1_upscaler import FSR1_UPSCALERS, Fsr1Writer
 from .rate_controller import FrameType as RateControllerFrameType, LeakyBucket, RateController
 from .stream_helper import PaddingAlignment, PaddingMode, is_bytes_like, prepare_frame
 from .video_reader import PNGReader, YUVReader
-from .video_writer import FFMpegWriter, PNGWriter, YUVWriter
+from .video_writer import FFMpegWriter, PNGWriter, VideoWriter, YUVWriter
 
 if TYPE_CHECKING:
     from ..metrics.simple_vqa.scorer import SimpleVQAStream
+
+_FFMPEG_RESIZE_OPTIONS = {
+    "-vf",
+    "-filter",
+    "-filter_complex",
+    "-filter_script",
+    "-filter_complex_script",
+    "-lavfi",
+    "-s",
+    "-sws_flags",
+}
 
 __all__ = [
     "EncoderTestDataset",
@@ -88,6 +100,8 @@ class EncoderTestParams:
     decoder_filename_format: str | None = None
     decoder_format: str | None = None
     decoder_compression_options: str | None = None
+    decoder_upscaler: str | None = None
+    decoder_size: tuple[int, int] | None = None
     lr_model_data_path: str | None = None
     max_batch_size: int = 1
     verbose: int = 0
@@ -134,6 +148,7 @@ class EncoderTestTask:
     mask_path_root: str | None = None
     target_type: str | None = None
     target_path: str | None = None
+    color_range: Literal["full", "limited"] = "full"
 
 
 def create_frame_reader(task, *, target=False):
@@ -277,13 +292,17 @@ class EncoderTestTaskProcessor:
             self._simple_vqa = auxiliary_models.simple_vqa_model
         self._simple_vqa_streams: list[SimpleVQAStream | None] = []
         self._simple_vqa_errors: list[str | None] = []
+        source_frame_rate = (
+            getattr(model, "frame_rate", None)
+            if getattr(model, "frame_count", None) is not None and task.params.frame_step == 1
+            else None
+        )
         self._simple_vqa_frame_rate = task.frame_rate
         if (
             self._simple_vqa is not None
             and getattr(model, "frame_count", None) is not None
             and task.params.frame_step == 1
         ):
-            source_frame_rate = getattr(model, "frame_rate", None)
             if source_frame_rate is not None:
                 self._simple_vqa_frame_rate = source_frame_rate
             else:
@@ -337,13 +356,23 @@ class EncoderTestTaskProcessor:
                 else:
                     compression_options = None
                 os.makedirs(os.path.dirname(task_qp.decoded_path), exist_ok=True)
-                return FFMpegWriter(
+                width, height = task.params.decoder_size or (task.src_width, task.src_height)
+                writer: VideoWriter = FFMpegWriter(
                     task_qp.decoded_path,
-                    width=task.src_width,
-                    height=task.src_height,
-                    fps=task.frame_rate / task.params.frame_step,
+                    width=width,
+                    height=height,
+                    fps=(source_frame_rate or task.frame_rate) / task.params.frame_step,
                     ffmpeg_options=compression_options,
+                    color_range=task.color_range,
                 )
+                if task.params.decoder_upscaler is not None:
+                    writer = Fsr1Writer(
+                        writer,
+                        name=task.params.decoder_upscaler,
+                        color_range=task.color_range,
+                        device=self.device,
+                    )
+                return writer
             else:
                 raise ValueError("Unknown source format")
 
@@ -818,6 +847,7 @@ class EncoderTestTaskProcessor:
         if self._mask_reader is not None:
             mask = self._mask_reader(frame_idx * params.frame_step)
         elif self._segmentation_model is not None:
+            mask_input = ycbcr2rgb(x, color_range=task.color_range) if params.is_yuv420 else x
             if isinstance(self._segmentation_model.model, FaRLModel):
                 # FaRL/facer warp-grid path reaches a CuBLAS-backed torch.bmm which fails in deterministic mode
                 original_torch_deterministic_flag = torch.are_deterministic_algorithms_enabled()
@@ -826,14 +856,14 @@ class EncoderTestTaskProcessor:
                     logging.info("Forcing non-deterministic algorithms for FaRL segmentation mask calculation")
                     self._farl_nondeterministic_logged = True
                 try:
-                    mask = self._segmentation_model(x, is_yuv420=params.is_yuv420)
+                    mask = self._segmentation_model(mask_input, is_yuv420=False)
                 except Exception:
                     logging.exception(f"FaRL segmentation failed for {self.task.seq_name} frame {frame_idx}")
                     raise
                 finally:
                     torch.use_deterministic_algorithms(original_torch_deterministic_flag)
             else:
-                mask = self._segmentation_model(x, is_yuv420=params.is_yuv420)
+                mask = self._segmentation_model(mask_input, is_yuv420=False)
         else:
             mask = None
 
@@ -1203,8 +1233,8 @@ class EncoderTestTaskProcessor:
             y, u, v = image
             y_rec, u_rec, v_rec = yuv_444_to_420(x_hat)
             if rgb_required:
-                rgb = ycbcr2rgb(yuv_420_to_444(image))
-                rgb_rec = ycbcr2rgb(x_hat)
+                rgb = ycbcr2rgb(yuv_420_to_444(image), color_range=self.task.color_range)
+                rgb_rec = ycbcr2rgb(x_hat, color_range=self.task.color_range)
             else:
                 rgb = rgb_rec = None
 
@@ -1541,6 +1571,24 @@ class EncoderTester:
         elif params.i_frame_q_index_list is not None or params.p_frame_q_index_list is not None:
             raise ValueError("bitrate_list can not be used with i_frame_q_index_list or p_frame_q_index_list")
 
+        if params.decoder_upscaler is not None:
+            if params.decoder_upscaler not in FSR1_UPSCALERS:
+                raise ValueError(
+                    f"Unknown decoder_upscaler {params.decoder_upscaler!r}; expected one of {FSR1_UPSCALERS}"
+                )
+            if not params.decoder_folder_path or params.decoder_format != "mp4" or not params.is_yuv420:
+                raise ValueError("decoder_upscaler needs decoder_folder, decoder_format mp4 and yuv420")
+            if params.decoder_size is None:
+                raise ValueError("decoder_upscaler needs decoder_size")
+            out_w, out_h = params.decoder_size
+            if out_w <= 0 or out_h <= 0 or out_w % 2 or out_h % 2:
+                raise ValueError(f"decoder_size must be positive even dimensions, got {out_w}x{out_h}")
+            ffmpeg_options = shlex.split(params.decoder_compression_options or "", comments=False, posix=True)
+            if any(option.split(":", 1)[0] in _FFMPEG_RESIZE_OPTIONS for option in ffmpeg_options):
+                raise ValueError("decoder_compression_options must not resize with decoder_upscaler")
+        elif params.decoder_size is not None:
+            raise ValueError("decoder_size requires decoder_upscaler")
+
     def _init_q_index_lists(self, params: EncoderTestParams):
         i_list, p_list = params.i_frame_q_index_list, params.p_frame_q_index_list
 
@@ -1583,7 +1631,7 @@ class EncoderTester:
         return rate_list
 
     @staticmethod
-    def _load_testset_description(filename: str):
+    def load_testset_description(filename: str):
         with open(filename, "rt", encoding="utf-8") as f:
             description = json.load(f)
         if not isinstance(description.get("test_classes"), dict):
@@ -1594,6 +1642,46 @@ class EncoderTester:
     def _active_test_classes(description):
         return {name: value for name, value in description["test_classes"].items() if value.get("test", True)}
 
+    @classmethod
+    def get_single_resolution(cls, description, testset_name: str) -> tuple[int, int]:
+        sizes = {
+            (seq["width"], seq["height"])
+            for desc in cls._active_test_classes(description).values()
+            for seq in desc["sequences"].values()
+        }
+        if len(sizes) != 1:
+            raise ValueError(f"{testset_name}: decoder_upscaler needs one decoder_metrics resolution, got {sizes}")
+        return sizes.pop()
+
+    def _get_color_ranges(self, description, path):
+        params = self.params
+        ranges = {}
+        for name, dataset in self._active_test_classes(description).items():
+            color_range = ranges[name] = dataset.get("color_range", "full")
+            if color_range not in ("full", "limited"):
+                raise ValueError(f"{path}: {name}.color_range must be 'full' or 'limited', got {color_range!r}")
+            if color_range == "full":
+                continue
+            if not params.is_yuv420 or dataset["src_type"] != "yuv420":
+                raise ValueError(f"{path}: {name}: limited range requires the YUV420 benchmark path")
+            if params.decoder_folder_path and params.decoder_format not in (None, "yuv420", "mp4"):
+                raise ValueError(f"{path}: {name}: limited range supports only yuv420 or mp4 decoder output")
+            if params.calc_psnr_roi and params.precomputed_masks_path:
+                raise ValueError(f"{path}: {name}: precomputed masks are not supported with limited range")
+        return ranges
+
+    @classmethod
+    def validate_color_ranges(cls, source, target, source_path, target_path):
+        source_classes = cls._active_test_classes(source)
+        target_classes = cls._active_test_classes(target)
+        for name in source_classes.keys() & target_classes.keys():
+            source_range = source_classes[name].get("color_range", "full")
+            target_range = target_classes[name].get("color_range", "full")
+            if source_range != target_range:
+                raise ValueError(
+                    f"color_range differs for {name} ({source_path} vs {target_path}): {source_range} vs {target_range}"
+                )
+
     def _validate_target_description(self, source, target, source_path, target_path):
         source_classes = self._active_test_classes(source)
         target_classes = self._active_test_classes(target)
@@ -1602,6 +1690,7 @@ class EncoderTester:
                 f"Target test classes differ from source ({source_path} vs {target_path}): "
                 f"source={sorted(source_classes)}, target={sorted(target_classes)}"
             )
+        self.validate_color_ranges(source, target, source_path, target_path)
 
         fallback_frame_rate = self.params.frame_rate or 30
         for class_name, source_class in source_classes.items():
@@ -1645,13 +1734,14 @@ class EncoderTester:
         target_desc_filename: str | None = None,
         target_root: str | None = None,
     ):
-        testset_desc = self._load_testset_description(testset_desc_filename)
+        testset_desc = self.load_testset_description(testset_desc_filename)
+        color_ranges = self._get_color_ranges(testset_desc, testset_desc_filename)
 
         testset_root = testset_root or testset_desc.get("root_path", None)
         testset_root = testset_root or os.path.dirname(testset_desc_filename)
         target_desc = None
         if target_desc_filename is not None:
-            target_desc = self._load_testset_description(target_desc_filename)
+            target_desc = self.load_testset_description(target_desc_filename)
             self._validate_target_description(testset_desc, target_desc, testset_desc_filename, target_desc_filename)
             target_root = target_root or target_desc.get("root_path", None)
             target_root = target_root or os.path.dirname(target_desc_filename)
@@ -1697,6 +1787,15 @@ class EncoderTester:
                     raise ValueError(f"Unsuppoted decoder_format {decoder_format}")
 
             for seq_name, seq_desc in dataset_desc["sequences"].items():
+                if params.decoder_upscaler is not None:
+                    assert params.decoder_size is not None
+                    out_w, out_h = params.decoder_size
+                    in_w, in_h = seq_desc["width"], seq_desc["height"]
+                    if in_w % 2 or in_h % 2 or out_w <= in_w or out_h <= in_h:
+                        raise ValueError(
+                            f"{dataset_name}/{seq_name}: decoder_upscaler requires even source dimensions smaller"
+                            f" than output, got {in_w}x{in_h} -> {out_w}x{out_h}"
+                        )
                 intra_period = params.intra_period
                 if intra_period is None:
                     intra_period = seq_desc.get("gop") or 1
@@ -1810,6 +1909,7 @@ class EncoderTester:
                             if target_dataset_desc is not None and target_root is not None
                             else None
                         ),
+                        color_range=color_ranges[dataset_name],
                     )
 
                     yield task
@@ -1830,16 +1930,84 @@ class EncoderTester:
                 p_frame_model = i_frame_model
             else:
                 p_frame_model = self._get_task_model(task, self.p_frame_model)
-            with EncoderTestTaskProcessor(
-                task,
-                i_frame_model=i_frame_model,
-                p_frame_model=p_frame_model,
-                auxiliary_models=self.auxiliary_models,
-                read_one_frame=lambda: next(frame_iterator),
-            ) as processor:
-                result = processor.run()
+            try:
+                with EncoderTestTaskProcessor(
+                    task,
+                    i_frame_model=i_frame_model,
+                    p_frame_model=p_frame_model,
+                    auxiliary_models=self.auxiliary_models,
+                    read_one_frame=lambda: next(frame_iterator),
+                ) as processor:
+                    result = processor.run()
+            finally:
+                closed: set[int] = set()
+                for factory, instance in ((self.i_frame_model, i_frame_model), (self.p_frame_model, p_frame_model)):
+                    if instance is not factory and id(instance) not in closed and hasattr(instance, "close"):
+                        closed.add(id(instance))
+                        instance.close()
 
             yield task.dataset_name, task.seq_name, {qp.qp_desc: r for qp, r in zip(task.q_points, result)}
+
+    def _validate_decoder_paths(self, testset_name: str, task_list: list[EncoderTestTask]) -> None:
+        def file_identity(path: str) -> tuple[str, tuple[int, int] | None]:
+            norm = os.path.normcase(os.path.realpath(path))
+            try:
+                st = os.stat(path)
+            except OSError:
+                return norm, None
+            return norm, (st.st_dev, st.st_ino) if st.st_ino else None
+
+        stream_factories: list[Any] = []
+        seen_factories: set[int] = set()
+        for model in (self.i_frame_model, self.p_frame_model):
+            if model is not None and id(model) not in seen_factories and callable(getattr(model, "stream_path", None)):
+                seen_factories.add(id(model))
+                stream_factories.append(model)
+
+        input_paths: set[str] = set()
+        input_ids: set[tuple[int, int]] = set()
+        for task in task_list:
+            candidates: list[str] = []
+            if task.src_path:
+                candidates.append(
+                    task.src_path
+                    if task.src_type != "yuv420" or task.src_path.endswith(".yuv")
+                    else task.src_path + ".yuv"
+                )
+            if task.target_path:
+                candidates.append(
+                    task.target_path
+                    if task.target_type != "yuv420" or task.target_path.endswith(".yuv")
+                    else task.target_path + ".yuv"
+                )
+            for factory in stream_factories:
+                candidates.append(factory.stream_path(task))
+            for candidate in candidates:
+                norm, file_id = file_identity(candidate)
+                input_paths.add(norm)
+                if file_id is not None:
+                    input_ids.add(file_id)
+
+        output_paths: set[str] = set()
+        output_ids: set[tuple[int, int]] = set()
+        for task in task_list:
+            for qp in task.q_points:
+                if not qp.decoded_path:
+                    continue
+                norm, file_id = file_identity(qp.decoded_path)
+                if norm in output_paths or (file_id is not None and file_id in output_ids):
+                    raise ValueError(
+                        f"{testset_name}: duplicate decoder output path {qp.decoded_path!r};"
+                        " check decoder_filename_format"
+                    )
+                if norm in input_paths or (file_id is not None and file_id in input_ids):
+                    raise ValueError(
+                        f"{testset_name}: decoder output path {qp.decoded_path!r} matches an input file;"
+                        " check decoder_folder and decoder_filename_format"
+                    )
+                output_paths.add(norm)
+                if file_id is not None:
+                    output_ids.add(file_id)
 
     @staticmethod
     def _get_task_model(task: EncoderTestTask, model: nn.Module | Callable[[EncoderTestTask], nn.Module] | None):
@@ -1902,6 +2070,8 @@ class EncoderTester:
         )
         if len(task_list) == 0:
             raise ValueError(f"No test sequences found in testset {testset_name}")
+        if self.params.decoder_folder_path:
+            self._validate_decoder_paths(testset_name, task_list)
 
         n_frames = sum(task.n_frames for task in task_list)
         n_videos = len({(task.dataset_name, task.seq_name) for task in task_list})

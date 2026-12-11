@@ -42,6 +42,7 @@ from conversion.const import (
 from conversion.types import (
     ConversionMetadata,
     CoremlComputeUnits,
+    ImageFormat,
     MlvcVersion,
     ModelPrecision,
     ModelType,
@@ -496,6 +497,13 @@ def _add_export_arguments(parser: argparse.ArgumentParser):
         default=DEFAULT_MODEL_HEIGHT,
         help="Height of the model input",
     )
+    group_split.add_argument(
+        "--image-format",
+        type=ImageFormat,
+        choices=[x.value for x in ImageFormat],
+        default=ImageFormat.YUV444_FP16.value,
+        help="Image tensor format of the split model",
+    )
 
     # Runtime
     group_runtime = parser.add_argument_group("Runtime params")
@@ -663,6 +671,13 @@ def _add_bundle_arguments(parser: argparse.ArgumentParser):
         ],
         help="List of input sizes as WxH (e.g. 640x360 368x208)",
     )
+    group_bundle_arguments.add_argument(
+        "--image-format",
+        type=ImageFormat,
+        choices=[x.value for x in ImageFormat],
+        default=ImageFormat.YUV444_FP16.value,
+        help="Image tensor format of the split model",
+    )
 
     group_bundle_arguments.add_argument(
         "--mlvc-version",
@@ -744,6 +759,7 @@ def _export_model(
     runtime_params: RuntimeParams,
     model_width: int,
     model_height: int,
+    image_format: ImageFormat,
     exporter_params_json: str,
     job_outputs_dir: str = DEFAULT_JOB_OUTPUTS_DIR,
     **kwargs,
@@ -773,6 +789,7 @@ def _export_model(
         runtime_params=runtime_params,
         model_width=model_width,
         model_height=model_height,
+        image_format=image_format,
     )
 
     exporter = exporter_factory(
@@ -853,6 +870,7 @@ def _bundle(
     test_data_dir: Path | str,
     skip_if_exists: bool = False,
     *,
+    image_format: ImageFormat = ImageFormat.YUV444_FP16,
     exporter_params_json: str = "{}",
     **kwargs,
 ):
@@ -873,7 +891,12 @@ def _bundle(
     for model_width, model_height in model_input_sizes:
         print(f"Converting model for input size {model_width}x{model_height}...")
 
-        split_model = split_full_model(full_model=full_model, model_width=model_width, model_height=model_height)
+        split_model = split_full_model(
+            full_model=full_model,
+            model_width=model_width,
+            model_height=model_height,
+            image_format=image_format,
+        )
 
         exporter = exporter_factory(
             split_model=split_model,
