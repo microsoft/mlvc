@@ -9,6 +9,7 @@ import queue
 import subprocess
 import threading
 from collections.abc import Sequence
+from typing import Literal
 
 import numpy as np
 from PIL import Image
@@ -285,13 +286,32 @@ class _FFMpegWriterLoop:
 
 
 class FFMpegWriter(VideoWriter):
-    def __init__(self, dst_path, *, width, height, fps, ffmpeg_options: Sequence[str] | None = None):
+    def __init__(
+        self,
+        dst_path,
+        *,
+        width,
+        height,
+        fps,
+        ffmpeg_options: Sequence[str] | None = None,
+        color_range: Literal["full", "limited"] = "full",
+    ):
         super().__init__(dst_path, width, height)
+        if color_range not in ("full", "limited"):
+            raise ValueError(f"Unsupported color range: {color_range!r}")
+        self._color_range = color_range
 
         self.format_adapter = FrameFormatAdapter("420")
         buffer_size = width * height * 3 * np.dtype(self.format_adapter.dtype).itemsize // 2
 
         # fmt: off
+        # Keep full-range output untagged for legacy FFmpeg readers.
+        limited_range_tags = (
+            "-color_range", "tv",
+            "-colorspace", "bt709",
+            "-color_primaries", "bt709",
+            "-color_trc", "bt709",
+        )
         args = [
             "ffmpeg",
             "-v", "quiet",
@@ -299,6 +319,7 @@ class FFMpegWriter(VideoWriter):
             "-pix_fmt", "yuv420p",
             "-s", f"{width}x{height}",
             "-r", str(fps),
+            *(limited_range_tags if color_range == "limited" else ()),
             "-i", "-",
             "-y",
         ]
@@ -326,9 +347,13 @@ class FFMpegWriter(VideoWriter):
         self._writer_thread.start()
 
     def __del__(self):
-        self._writer_loop.close()
+        writer_loop = getattr(self, "_writer_loop", None)
+        if writer_loop is not None:
+            writer_loop.close()
 
     def write_one_frame(self, rgb=None, y=None, uv=None, src_format="420"):
+        if self._color_range == "limited" and src_format == "rgb":
+            raise ValueError("FFMpegWriter with color_range='limited' expects limited-range YUV input, not 'rgb'")
         y, uv = self.format_adapter(src_format=src_format, rgb=rgb, y=y, uv=uv)
         self._writer_loop.write(y.tobytes(), uv.tobytes())
 

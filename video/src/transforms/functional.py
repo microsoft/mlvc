@@ -215,12 +215,13 @@ def down_and_upsample(yuv: Tensor) -> Tensor:
     return torch.cat((y, u, v), dim=1)
 
 
-def ycbcr2rgb(ycbcr: Tensor) -> Tensor:
+def ycbcr2rgb(ycbcr: Tensor, *, color_range: Literal["full", "limited"] = "full") -> Tensor:
     """YCbCr to RGB conversion for torch Tensor.
     Using ITU-R BT.709 coefficients.
 
     Args:
         ycbcr (torch.Tensor): 3D or 4D floating point RGB tensor
+        color_range: Full range (legacy chroma center 0.5) or limited range (16-235 Y, 16-240 chroma).
 
     Returns:
         rgb (torch.Tensor): converted tensor
@@ -228,9 +229,16 @@ def ycbcr2rgb(ycbcr: Tensor) -> Tensor:
     _check_input_tensor(ycbcr)
 
     y, cb, cr = ycbcr.chunk(3, -3)
+    if color_range == "limited":
+        y = (y - 16 / 255) * (255 / 219)
+        cb = (cb - 128 / 255) * (255 / 224)
+        cr = (cr - 128 / 255) * (255 / 224)
+    else:
+        cb = cb - 0.5
+        cr = cr - 0.5
     Kr, Kg, Kb = YCBCR_WEIGHTS["ITU-R_BT.709"]
-    r = y + (2 - 2 * Kr) * (cr - 0.5)
-    b = y + (2 - 2 * Kb) * (cb - 0.5)
+    r = y + (2 - 2 * Kr) * cr
+    b = y + (2 - 2 * Kb) * cb
     g = (y - Kr * r - Kb * b) / Kg
     rgb = torch.cat((r, g, b), dim=-3)
     rgb = torch.clamp(rgb, 0.0, 1.0)

@@ -12,10 +12,18 @@ from coremltools.optimize.torch.quantization import (
     ModuleLinearQuantizerConfig,
 )
 
-from ..types import ConversionMetadata, ModelData, ModelPartMetadata, ModelPrecision, ModelType, TensorLayout
+from ..types import (
+    ConversionMetadata,
+    ImageFormat,
+    ModelData,
+    ModelPartMetadata,
+    ModelPrecision,
+    ModelType,
+    TensorLayout,
+)
 from ..utils import iter_namedtuple, to_torch_namedtuple
 from . import _coreml_utils  # noqa: F401
-from ._base_exporter import BaseExporter
+from ._base_exporter import _IMAGE_FIELDS, BaseExporter
 
 
 def _quantize(model: torch.nn.Module, example_model_data: list[ModelData]) -> torch.nn.Module:
@@ -54,6 +62,9 @@ class CoreMLExporter(BaseExporter):
         coreml_append_pass_pipelines: list[str] | None = None,
         **kwargs,
     ):
+        super().__init__(model_type=ModelType.COREML, **kwargs)
+        if TensorLayout.NHWC in (self._image_layout, self._feature_layout):
+            raise ValueError("CoreML exporter only supports NCHW layouts")
         if coreml_append_pass_pipelines is None:
             coreml_append_pass_pipelines = [
                 "mlvc::fast_prediction_workaround",
@@ -62,10 +73,9 @@ class CoreMLExporter(BaseExporter):
                 "mlvc::gather_first",
             ]
         if coreml_prepend_pass_pipelines is None:
-            coreml_prepend_pass_pipelines = []
-        super().__init__(model_type=ModelType.COREML, **kwargs)
-        if TensorLayout.NHWC in (self._image_layout, self._feature_layout):
-            raise ValueError("CoreML exporter only supports NCHW layouts")
+            coreml_prepend_pass_pipelines = (
+                ["mlvc::optimize_nv12_io"] if self._split_model.image_format == ImageFormat.NV12 else []
+            )
         self._quantize_int8 = quantize_int8
         self._minimum_deployment_target = minimum_deployment_target
         self._coreml_prepend_pass_pipelines = coreml_prepend_pass_pipelines
@@ -95,27 +105,40 @@ class CoreMLExporter(BaseExporter):
                 return np.float32 if self._precision == ModelPrecision.FP32 else np.float16
             return dtype
 
-        inputs = [
-            ct.TensorType(
-                shape=value.shape,
+        is_nv12 = self._split_model.image_format == ImageFormat.NV12
+
+        def _make_io_type(field: str, value: np.ndarray, *, is_input: bool):
+            if is_nv12 and field in _IMAGE_FIELDS and value.dtype == np.uint8:
+                if (
+                    value.ndim != 4
+                    or value.shape[:2] != (1, 1)
+                    or min(value.shape[2:]) <= 0
+                    or value.shape[2] % 3 != 0
+                    or value.shape[3] % 2 != 0
+                ):
+                    raise ValueError(f"CoreML NV12 '{field}' requires shape [1, 1, 3*H/2, even W], got {value.shape}")
+                return ct.ImageType(
+                    shape=value.shape if is_input else None,
+                    color_layout=ct.colorlayout.GRAYSCALE,
+                    name=field,
+                )
+            return ct.TensorType(
+                shape=value.shape if is_input else None,
                 dtype=_dtype_mapping(value.dtype),
                 name=field,
             )
-            for field, value in iter_namedtuple(example_input)
-        ]
-        outputs = [
-            ct.TensorType(dtype=_dtype_mapping(value.dtype), name=field)
-            for field, value in iter_namedtuple(example_output)
-        ]
+
+        inputs = [_make_io_type(field, value, is_input=True) for field, value in iter_namedtuple(example_input)]
+        outputs = [_make_io_type(field, value, is_input=False) for field, value in iter_namedtuple(example_output)]
 
         pipeline = ct.PassPipeline.DEFAULT
-        disabled_passes = [] if not fake_quantized else ["mlvc::pixel_shuffle_workaround"]
-        for i, pass_name in enumerate(self._coreml_prepend_pass_pipelines):
-            if pass_name not in disabled_passes:
-                pipeline.insert_pass(i, pass_name)
-        for pass_name in self._coreml_append_pass_pipelines:
-            if pass_name not in disabled_passes:
-                pipeline.append_pass(pass_name)
+        disabled_passes = set() if not fake_quantized else {"mlvc::pixel_shuffle_workaround"}
+        prepend_passes = [p for p in self._coreml_prepend_pass_pipelines if p not in disabled_passes]
+        append_passes = [p for p in self._coreml_append_pass_pipelines if p not in disabled_passes]
+        for i, pass_name in enumerate(prepend_passes):
+            pipeline.insert_pass(i, pass_name)
+        for pass_name in append_passes:
+            pipeline.append_pass(pass_name)
 
         compute_precision = ct.precision.FLOAT32 if self._precision == ModelPrecision.FP32 else ct.precision.FLOAT16
 

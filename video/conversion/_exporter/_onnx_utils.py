@@ -23,7 +23,10 @@ class OnnxOptimizer:
     def optimize(self, passes=DEFAULT_ONNX_PASSES):
         for pass_name in passes:
             print(f"Running ONNX optimization pass: {pass_name}")
-            if pass_name == "onnxscript_optimizations":
+            if pass_name == "fuse_conv_concat_conv":
+                self._fuse_conv_concat_conv()
+                onnxscript.optimizer.remove_unused_nodes(self._model)
+            elif pass_name == "onnxscript_optimizations":
                 model_ir = ir.from_proto(self._model)
                 onnxscript.optimizer.optimize(model_ir)
                 self._model = ir.to_proto(model_ir)
@@ -55,6 +58,10 @@ class OnnxOptimizer:
                 self._qc_workaround_squeeze_gather_4d()
             elif pass_name == "qc_workaround_clip_min_only":
                 self._qc_workaround_clip_min_only()
+            elif pass_name == "qc_workaround_nv12_qdq":
+                self._qc_workaround_nv12_qdq()
+            elif pass_name == "nv12_output_qdq":
+                self._qc_workaround_nv12_qdq(quantize_input=False, quantize_output=True)
             else:
                 raise ValueError(f"Unknown pass: {pass_name}")
         return self._model
@@ -65,10 +72,13 @@ class OnnxOptimizer:
         if len([node for node in list(graph.node) if node.op_type == "Reciprocal"]) == 0:
             return
 
-        # Create a scalar "1.0" initializer if needed
+        # Create a scalar "1.0" initializer matching the graph's floating-point precision
+        is_fp16 = any(
+            v.type.tensor_type.elem_type == onnx.TensorProto.FLOAT16 for v in (*graph.input, *graph.output)
+        ) or any(init.data_type == onnx.TensorProto.FLOAT16 for init in graph.initializer)
         one_init = onnx.helper.make_tensor(
             name="reciprocal_ones_const",
-            data_type=onnx.TensorProto.FLOAT16,
+            data_type=onnx.TensorProto.FLOAT16 if is_fp16 else onnx.TensorProto.FLOAT,
             dims=[1],
             vals=[1.0],
         )
@@ -226,6 +236,249 @@ class OnnxOptimizer:
             print(f"qc_workaround_clip_min_only: replaced {count} Clip node(s) with Max")
             onnxscript.optimizer.remove_unused_nodes(self._model)
 
+    def _remove_value_info(self, names: set[str]) -> None:
+        kept = [vi for vi in self._graph.value_info if vi.name not in names]
+        del self._graph.value_info[:]
+        self._graph.value_info.extend(kept)
+
+    def _qc_workaround_nv12_qdq(self, *, quantize_input: bool = True, quantize_output: bool = True):
+        # Replace NV12 uint8<->fp16 boundary ops with centered QDQ ops (zp=128) for NPU accuracy and speed:
+        # - Encoder uint8 input: Cast -> Sub(128) -> Mul(1/255) => DequantizeLinear(fp32 1/255, u8 128) -> Cast(fp16)
+        # - Decoder uint8 output: Mul(255) -> Add(128) -> Round -> Clip(0, 255) -> Cast(u8)
+        #   => Cast(fp32) -> QuantizeLinear(fp32 1/255, u8 128)
+        self._build_lookup_tables()
+        graph = self._graph
+        graph_outputs = {o.name for o in graph.output}
+        producers = {out: node for node in graph.node for out in node.output}
+        nv12_scale, nv12_zp = 255.0, 128
+
+        def get_scalar(name: str) -> float | None:
+            try:
+                arr = self._get_constant(name)
+            except ValueError:
+                return None
+            return float(arr.reshape(-1)[0]) if arr.size == 1 else None
+
+        def single_producer(tensor_name: str, op_type: str, *, internal: bool = True) -> onnx.NodeProto:
+            node = producers.get(tensor_name)
+            if node is None or node.op_type != op_type:
+                raise ValueError(f"Expected {tensor_name!r} to be produced by {op_type}")
+            if internal and (tensor_name in graph_outputs or self._get_child_node(node) is None):
+                raise ValueError(f"Expected {op_type} {node.name!r} to have a single internal consumer")
+            return node
+
+        def single_child(node: onnx.NodeProto, op_type: str) -> onnx.NodeProto:
+            child = self._get_child_node(node)
+            if node.output[0] in graph_outputs or child is None or child.op_type != op_type:
+                raise ValueError(f"Expected {node.op_type} {node.name!r} to feed a single internal {op_type} node")
+            return child
+
+        def other_scalar_input(node: onnx.NodeProto, expected: float, *, rtol: float = 1e-5) -> str:
+            c0, c1 = get_scalar(node.input[0]), get_scalar(node.input[1])
+            if c1 is not None and np.isclose(c1, expected, rtol=rtol):
+                return node.input[0]
+            if node.op_type != "Sub" and c0 is not None and np.isclose(c0, expected, rtol=rtol):
+                return node.input[1]
+            raise ValueError(f"Expected {node.op_type}({expected}), got constants ({c0}, {c1})")
+
+        changed = False
+        stale_value_info: set[str] = set()
+
+        for value in graph.input if quantize_input else ():
+            if value.type.tensor_type.elem_type != onnx.TensorProto.UINT8:
+                continue
+            cast_nodes = self._input_to_nodes_map.get(value.name, [])
+            if len(cast_nodes) != 1 or cast_nodes[0].op_type != "Cast":
+                raise ValueError(f"Expected uint8 input {value.name!r} to feed a single Cast node")
+            cast_node = cast_nodes[0]
+            sub_node = single_child(cast_node, "Sub")
+            if other_scalar_input(sub_node, float(nv12_zp)) != cast_node.output[0]:
+                raise ValueError(f"Expected Cast {cast_node.name!r} to feed Sub({nv12_zp})")
+            mul_node = single_child(sub_node, "Mul")
+            if other_scalar_input(mul_node, 1.0 / nv12_scale, rtol=1e-2) != sub_node.output[0]:
+                raise ValueError(f"Expected Sub {sub_node.name!r} to feed Mul(1/{int(nv12_scale)})")
+
+            dq_scale, dq_zp = f"{value.name}_nv12_dq_scale", f"{value.name}_nv12_dq_zp"
+            f32_out = f"{value.name}_nv12_f32"
+            graph.initializer.append(
+                onnx.numpy_helper.from_array(np.array(1.0 / nv12_scale, dtype=np.float32), dq_scale)
+            )
+            graph.initializer.append(onnx.numpy_helper.from_array(np.array(nv12_zp, dtype=np.uint8), dq_zp))
+            idx = list(graph.node).index(cast_node)
+            for n in (cast_node, sub_node, mul_node):
+                stale_value_info.update(n.output)
+                graph.node.remove(n)
+            graph.node.insert(idx, onnx.helper.make_node("DequantizeLinear", [value.name, dq_scale, dq_zp], [f32_out]))
+            graph.node.insert(
+                idx + 1, onnx.helper.make_node("Cast", [f32_out], [mul_node.output[0]], to=onnx.TensorProto.FLOAT16)
+            )
+            changed = True
+
+        for value in graph.output if quantize_output else ():
+            if value.type.tensor_type.elem_type != onnx.TensorProto.UINT8:
+                continue
+            cast_node = single_producer(value.name, "Cast", internal=False)
+            clip_node = single_producer(cast_node.input[0], "Clip")
+            clip_min = get_scalar(clip_node.input[1]) if len(clip_node.input) >= 2 and clip_node.input[1] else None
+            clip_max = get_scalar(clip_node.input[2]) if len(clip_node.input) >= 3 and clip_node.input[2] else None
+            if (
+                clip_min is None
+                or clip_max is None
+                or not (np.isclose(clip_min, 0.0) and np.isclose(clip_max, nv12_scale))
+            ):
+                raise ValueError(f"Expected NV12 output Clip(0, {int(nv12_scale)}), got ({clip_min}, {clip_max})")
+            round_node = single_producer(clip_node.input[0], "Round")
+            add_node = single_producer(round_node.input[0], "Add")
+            mul_node = single_producer(other_scalar_input(add_node, float(nv12_zp)), "Mul")
+            nv12_in = other_scalar_input(mul_node, nv12_scale)
+
+            q_scale, q_zp = f"{value.name}_nv12_q_scale", f"{value.name}_nv12_q_zp"
+            f32_in = f"{value.name}_nv12_f32"
+            graph.initializer.append(
+                onnx.numpy_helper.from_array(np.array(1.0 / nv12_scale, dtype=np.float32), q_scale)
+            )
+            graph.initializer.append(onnx.numpy_helper.from_array(np.array(nv12_zp, dtype=np.uint8), q_zp))
+            idx = list(graph.node).index(mul_node)
+            for n in (mul_node, add_node, round_node, clip_node, cast_node):
+                stale_value_info.update(n.output)
+                graph.node.remove(n)
+            graph.node.insert(idx, onnx.helper.make_node("Cast", [nv12_in], [f32_in], to=onnx.TensorProto.FLOAT))
+            graph.node.insert(idx + 1, onnx.helper.make_node("QuantizeLinear", [f32_in, q_scale, q_zp], [value.name]))
+            changed = True
+
+        if not changed:
+            return
+        onnxscript.optimizer.remove_unused_nodes(self._model)
+        self._remove_value_info(stale_value_info)
+
+    def _fuse_conv_concat_conv(self):
+        # Fuse linear 1x1 Conv -> Concat(axis=1) -> 1x1 Conv (e.g., encoder conv1 into conv2.0.adaptor)
+        # by folding W1/b1 into the matching channel slice of W2 and b2.
+        def is_plain_1x1_conv(node: onnx.NodeProto) -> bool:
+            if node.op_type != "Conv" or len(node.input) < 2:
+                return False
+            w_init = self._get_initializer(node.input[1])
+            if w_init is None or len(w_init.dims) != 4 or list(w_init.dims[2:]) != [1, 1]:
+                return False
+            for attr in node.attribute:
+                if attr.name == "group" and attr.i != 1:
+                    return False
+                if attr.name in ("strides", "dilations") and any(v != 1 for v in attr.ints):
+                    return False
+                if attr.name == "pads" and any(v != 0 for v in attr.ints):
+                    return False
+                if attr.name == "kernel_shape" and list(attr.ints) != [1, 1]:
+                    return False
+            return True
+
+        while True:
+            self._build_lookup_tables()
+            graph = self._graph
+            graph_outputs = {o.name for o in graph.output}
+            model_changed = False
+            for conv1 in list(graph.node):
+                if not is_plain_1x1_conv(conv1) or conv1.output[0] in graph_outputs:
+                    continue
+                concat = self._get_child_node(conv1)
+                if concat is None or concat.op_type != "Concat" or concat.output[0] in graph_outputs:
+                    continue
+                try:
+                    if self._get_attr(concat, "axis").i != 1:
+                        continue
+                except ValueError:
+                    continue
+                if list(concat.input).count(conv1.output[0]) != 1:
+                    continue
+                conv2 = self._get_child_node(concat)
+                if conv2 is None or not is_plain_1x1_conv(conv2):
+                    continue
+                if len(self._input_to_nodes_map.get(conv2.input[1], [])) != 1:
+                    continue
+                if (
+                    len(conv2.input) >= 3
+                    and conv2.input[2]
+                    and len(self._input_to_nodes_map.get(conv2.input[2], [])) != 1
+                ):
+                    continue
+
+                slot = list(concat.input).index(conv1.output[0])
+                try:
+                    ch_start = sum(self._get_tensor_shape(inp)[1] for inp in concat.input[:slot])
+                except ValueError:
+                    continue
+
+                w1_init = self._get_initializer(conv1.input[1])
+                w2_init = self._get_initializer(conv2.input[1])
+                assert w1_init is not None and w2_init is not None
+                c1_out = w1_init.dims[0]
+                if ch_start + c1_out > w2_init.dims[1]:
+                    continue
+
+                has_b1 = len(conv1.input) >= 3 and bool(conv1.input[2])
+                has_b2 = len(conv2.input) >= 3 and bool(conv2.input[2])
+                b1_init = self._get_initializer(conv1.input[2]) if has_b1 else None
+                b2_init = self._get_initializer(conv2.input[2]) if has_b2 else None
+                if (has_b1 and b1_init is None) or (has_b2 and b2_init is None):
+                    continue
+
+                w1 = onnx.numpy_helper.to_array(w1_init).astype(np.float64).squeeze(-1).squeeze(-1)
+                b1 = (
+                    onnx.numpy_helper.to_array(b1_init).astype(np.float64)
+                    if b1_init is not None
+                    else np.zeros(c1_out, dtype=np.float64)
+                )
+                w2_arr = onnx.numpy_helper.to_array(w2_init)
+                w2 = w2_arr.astype(np.float64).squeeze(-1).squeeze(-1)
+                b2 = (
+                    onnx.numpy_helper.to_array(b2_init).astype(np.float64)
+                    if b2_init is not None
+                    else np.zeros(w2.shape[0], dtype=np.float64)
+                )
+
+                w2_slice = w2[:, ch_start : ch_start + c1_out]
+                w_new = np.concatenate([w2[:, :ch_start], w2_slice @ w1, w2[:, ch_start + c1_out :]], axis=1)
+                b_new = w2_slice @ b1 + b2
+                if float(np.abs(w_new).max()) >= 10000.0 or float(np.abs(b_new).max()) >= 10000.0:
+                    continue
+
+                w2_init.CopyFrom(
+                    onnx.numpy_helper.from_array(w_new[:, :, None, None].astype(w2_arr.dtype), w2_init.name)
+                )
+                if b2_init is not None:
+                    b2_init.CopyFrom(onnx.numpy_helper.from_array(b_new.astype(w2_arr.dtype), b2_init.name))
+                elif b1_init is not None:
+                    b_name = f"{conv2.name or conv2.output[0]}_fused_bias"
+                    graph.initializer.append(onnx.numpy_helper.from_array(b_new.astype(w2_arr.dtype), b_name))
+                    if len(conv2.input) < 3:
+                        conv2.input.append(b_name)
+                    else:
+                        conv2.input[2] = b_name
+
+                producers = {out: n for n in graph.node for out in n.output}
+                inner_concat = producers.get(conv1.input[0])
+                stale = {conv1.output[0], concat.output[0]}
+                if (
+                    inner_concat is not None
+                    and inner_concat.op_type == "Concat"
+                    and conv1.input[0] not in graph_outputs
+                    and self._get_child_node(inner_concat) is conv1
+                    and any(a.name == "axis" and a.i == 1 for a in inner_concat.attribute)
+                ):
+                    new_inputs = list(concat.input)
+                    new_inputs[slot : slot + 1] = list(inner_concat.input)
+                    concat.input[:] = new_inputs
+                    graph.node.remove(inner_concat)
+                    stale.add(inner_concat.output[0])
+                else:
+                    concat.input[slot] = conv1.input[0]
+                graph.node.remove(conv1)
+                self._remove_value_info(stale)
+                print(f"fuse_conv_concat_conv: fused {conv1.name} into {conv2.name}")
+                model_changed = True
+                break
+            if not model_changed:
+                break
+
     def _use_space_to_depth(self):
         # Qualcomm HTP does not support PixelUnshuffle, replace it with SpaceToDepth
         while True:
@@ -336,6 +589,11 @@ class OnnxOptimizer:
 
         concat_node = None
         if conv_node.op_type == "Concat":
+            try:
+                if self._get_attr(conv_node, "axis").i != 1:
+                    return None
+            except ValueError:
+                return None
             concat_node = conv_node
             conv_node = self._get_child_node(conv_node)
             if conv_node is None or conv_node.op_type != "Conv":
@@ -371,26 +629,29 @@ class OnnxOptimizer:
         weights = onnx.numpy_helper.to_array(weights_initializer)
 
         if concat_node is not None:
-            num_channels = self._get_tensor_shape(concat_node.input[0])[1]
-            weights0 = weights[:, :num_channels]
-            weights1 = weights[:, num_channels:]
-            weights = weights0
+            concat_idx = list(concat_node.input).index(reshape_node2.output[0])
+            ch_start = sum(self._get_tensor_shape(inp)[1] for inp in concat_node.input[:concat_idx])
+            ch_end = ch_start + self._get_tensor_shape(reshape_node2.output[0])[1]
+            w_slice = weights[:, ch_start:ch_end]
+        else:
+            ch_start, ch_end = 0, weights.shape[1]
+            w_slice = weights
 
-        original_shape = weights.shape
+        original_shape = w_slice.shape
         new_shape = (
-            weights.shape[0],
-            weights.shape[1] // (blocksize**2),
+            w_slice.shape[0],
+            w_slice.shape[1] // (blocksize**2),
             blocksize,
             blocksize,
-            weights.shape[2],
-            weights.shape[3],
+            w_slice.shape[2],
+            w_slice.shape[3],
         )
-        weights = weights.reshape(new_shape)
-        weights = weights.transpose(0, 2, 3, 1, 4, 5)
-        weights = weights.reshape(original_shape)
+        w_slice = w_slice.reshape(new_shape).transpose(0, 2, 3, 1, 4, 5).reshape(original_shape)
 
         if concat_node is not None:
-            weights = np.concatenate([weights, weights1], axis=1)
+            weights = np.concatenate([weights[:, :ch_start], w_slice, weights[:, ch_end:]], axis=1)
+        else:
+            weights = w_slice
 
         weights_initializer.CopyFrom(onnx.numpy_helper.from_array(weights, weights_initializer.name))
 
@@ -740,4 +1001,15 @@ def convert_io_to_nhwc(
     nodes = list(graph.node)
     del graph.node[:]
     graph.node.extend([*input_transposes, *nodes, *output_transposes])
+
     onnx.checker.check_model(model)
+
+
+def align_uint8_input_casts_to_fp16(model: onnx.ModelProto) -> None:
+    """Fix Cast(uint8 -> fp32) left feeding fp16 ops by onnxconverter_common.float16."""
+    uint8_inputs = {inp.name for inp in model.graph.input if inp.type.tensor_type.elem_type == onnx.TensorProto.UINT8}
+    for node in model.graph.node:
+        if node.op_type == "Cast" and node.input and node.input[0] in uint8_inputs:
+            for attr in node.attribute:
+                if attr.name == "to" and attr.i == onnx.TensorProto.FLOAT:
+                    attr.i = onnx.TensorProto.FLOAT16

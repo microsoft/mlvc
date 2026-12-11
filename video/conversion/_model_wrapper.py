@@ -40,6 +40,16 @@ class ModelWrapper:
         self._input_type = namedtuple("ModelWrapperInput", [field.name for field in metadata.input_fields])
         self._output_type = namedtuple("ModelWrapperOutput", [field.name for field in metadata.output_fields])
         self._inference_time = 0.0
+        self._coreml_image_inputs: set[str] = set()
+        if model_type == ModelType.COREML and hasattr(model, "get_spec"):
+            spec = model.get_spec()
+            func_name = getattr(model, "function_name", None)
+            if func_name and spec.description.functions:
+                func_desc = next((f for f in spec.description.functions if f.name == func_name), None)
+                input_descs = func_desc.input if func_desc is not None else spec.description.input
+            else:
+                input_descs = spec.description.input
+            self._coreml_image_inputs = {inp.name for inp in input_descs if inp.type.WhichOneof("Type") == "imageType"}
 
     @classmethod
     def load_converted_model(
@@ -78,7 +88,7 @@ class ModelWrapper:
         # Prepare input
         model_inputs = self._input_type(
             **{
-                field.name: self._transform_input(getattr(inputs, field.name), field.layout)
+                field.name: self._transform_input(getattr(inputs, field.name), field.layout, field.name)
                 for field in self._metadata.input_fields
             }
         )
@@ -112,11 +122,19 @@ class ModelWrapper:
         )
         return model_outputs
 
-    def _transform_input(self, value: np.ndarray, layout: TensorLayout | None) -> torch.Tensor | np.ndarray:
+    def _transform_input(self, value: np.ndarray, layout: TensorLayout | None, field_name: str = "") -> Any:
         if not isinstance(value, np.ndarray):
             raise ValueError(f"Input must be a np.ndarray, got {type(value)}")
 
-        if self._model_type in ModelType.COREML:
+        if self._model_type == ModelType.COREML:
+            if field_name in self._coreml_image_inputs:
+                if value.dtype != np.uint8 or value.ndim != 4 or value.shape[:2] != (1, 1):
+                    raise ValueError(
+                        f"CoreML image input '{field_name}' requires uint8 [1, 1, H, W], got {value.dtype} {value.shape}"
+                    )
+                from PIL import Image
+
+                return Image.fromarray(np.ascontiguousarray(value[0, 0]), mode="L")
             # For CoreML it is more efficient to always use float32 inputs
             if value.dtype == np.float16:
                 # Use torch for faster conversion
@@ -137,6 +155,13 @@ class ModelWrapper:
     def _transform_output(self, value, layout: TensorLayout | None) -> np.ndarray:
         if isinstance(value, torch.Tensor):
             value = value.numpy()
+        elif self._model_type == ModelType.COREML and not isinstance(value, np.ndarray):
+            from PIL import Image
+
+            if isinstance(value, Image.Image):
+                if value.mode != "L":
+                    raise ValueError(f"CoreML image output requires grayscale ('L') mode, got {value.mode!r}")
+                value = np.array(value, dtype=np.uint8)[np.newaxis, np.newaxis, :, :]
 
         dtype = ModelPrecision.to_numpy_dtype(self._metadata.precision)
         torch_dtype = ModelPrecision.to_torch_dtype(self._metadata.precision)

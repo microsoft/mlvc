@@ -40,6 +40,9 @@ class Encoder(BaseEncoderPart):
         ["feature", "z_raw", "y_raw_0", "y_raw_1"],
     )
 
+    def _compress_core(self, x: torch.Tensor, dpb: dict[str, torch.Tensor], q_index_shifted: torch.Tensor):
+        return self.model.compress_core(x=x, dpb=dpb, q_index=q_index_shifted, do_shift_qp=False, get_recon=False)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -50,7 +53,7 @@ class Encoder(BaseEncoderPart):
             "ref_feature": ref_feature,
         }
 
-        results = self.model.compress_core(x=x, dpb=dpb, q_index=q_index_shifted, do_shift_qp=False, get_recon=False)
+        results = self._compress_core(x, dpb, q_index_shifted)
 
         feature = results["dpb"]["ref_feature"]
         (y_raw_0, _scales_0), (y_raw_1, _scales_1) = results["y_raw"]

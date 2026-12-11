@@ -2,7 +2,7 @@
 # Licensed under the MIT license.
 
 from ..const import get_default_target_device
-from ..types import ModelPrecision, ModelType, TargetDevice, TensorLayout
+from ..types import ImageFormat, ModelPrecision, ModelType, TargetDevice, TensorLayout
 from ._base_exporter import BaseExporter
 
 
@@ -26,8 +26,16 @@ def exporter_factory(
         if model_type == ModelType.ONNX and target_device == TargetDevice.QUALCOMM
         else TensorLayout.NCHW
     )
-    image_layout = default_layout if image_layout is None else TensorLayout(image_layout)
-    feature_layout = default_layout if feature_layout is None else TensorLayout(feature_layout)
+    split_model = kwargs.get("split_model")
+    is_nv12 = split_model is not None and split_model.image_format == ImageFormat.NV12
+    default_image_layout = TensorLayout.NCHW if is_nv12 else default_layout
+    default_feature_layout = (
+        TensorLayout.NHWC
+        if is_nv12 and model_type == ModelType.ONNX and target_device == TargetDevice.INTEL
+        else default_layout
+    )
+    image_layout = default_image_layout if image_layout is None else TensorLayout(image_layout)
+    feature_layout = default_feature_layout if feature_layout is None else TensorLayout(feature_layout)
 
     if model_type == ModelType.COREML:
         from ._coreml_exporter import CoreMLExporter

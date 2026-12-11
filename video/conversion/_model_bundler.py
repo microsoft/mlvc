@@ -18,6 +18,7 @@ from .const import DEFAULT_BUNDLE_DIR, get_default_target_device
 from .types import (
     BundleManifest,
     ConversionMetadata,
+    ImageFormat,
     MlvcVersion,
     ModelManifest,
     ModelMetadata,
@@ -52,24 +53,7 @@ class BaseBundler(ABC):
     def bundle(self, model_paths: list[Path | str]) -> BundleManifest:
         print(f"Bundling {len(model_paths)} models...")
 
-        # Prepare output directory
-        bundle_output_dir = (
-            self._output_path
-            / f"{self._bundle_name}-{self._model_type.value}-{self._target_device.value}-{self._mlvc_version}"
-        )
-        if bundle_output_dir.exists():
-            print(f"Clearing existing output directory: {bundle_output_dir}")
-            shutil.rmtree(bundle_output_dir, ignore_errors=True)
-        bundle_output_dir.mkdir(parents=True, exist_ok=True)
-
-        # Remove any existing archive
-        for suffix in [".tar", ".tar.gz"]:
-            archive_path = Path(self._output_path) / f"{bundle_output_dir.name}{suffix}"
-            if archive_path.exists():
-                print(f"Removing existing archive: {archive_path}")
-                archive_path.unlink()
-
-        # Load all models and metadata
+        # Load and validate model metadata before modifying output files
         conversion_metadata: dict[str, ConversionMetadata] = {}
         metadata_files: dict[str, Path] = {}
         gaussian_pmf_files: dict[str, Path] = {}
@@ -79,12 +63,14 @@ class BaseBundler(ABC):
         scale_decoder_weights_files: dict[str, Path] = {}
         extension = get_model_type_extension(self._model_type)
 
+        image_formats: set[ImageFormat] = set()
         for model_path in model_paths:
             metadata = ConversionMetadata.load(model_path)
             if self._model_type != metadata.params.exporter_params.model_type:
                 raise ValueError("Unexpected model type")
             if self._target_device != metadata.params.exporter_params.target_device:
                 raise ValueError("Unexpected target device")
+            image_formats.add(metadata.params.split_model_params.image_format)
 
             model_width = metadata.params.split_model_params.model_width
             model_height = metadata.params.split_model_params.model_height
@@ -103,6 +89,26 @@ class BaseBundler(ABC):
                 weights_file = scale_decoder_file.with_suffix(".bin")
                 if weights_file.exists():
                     scale_decoder_weights_files[model_id] = weights_file
+
+        if len(image_formats) > 1:
+            raise ValueError(f"All bundled models must share one image format, got {[f.value for f in image_formats]}")
+
+        # Prepare output directory
+        bundle_output_dir = (
+            self._output_path
+            / f"{self._bundle_name}-{self._model_type.value}-{self._target_device.value}-{self._mlvc_version}"
+        )
+        if bundle_output_dir.exists():
+            print(f"Clearing existing output directory: {bundle_output_dir}")
+            shutil.rmtree(bundle_output_dir, ignore_errors=True)
+        bundle_output_dir.mkdir(parents=True, exist_ok=True)
+
+        # Remove any existing archive
+        for suffix in [".tar", ".tar.gz"]:
+            archive_path = Path(self._output_path) / f"{bundle_output_dir.name}{suffix}"
+            if archive_path.exists():
+                print(f"Removing existing archive: {archive_path}")
+                archive_path.unlink()
 
         # Bundle all files
         metadata_bundle = self._bundle_json(metadata_files, bundle_output_dir)
@@ -168,6 +174,7 @@ class BaseBundler(ABC):
                 ltr_start_idx=model_params.ltr_start_idx,
                 ltr_period=model_params.ltr_period,
                 qp_mapping=model_params.qp_mapping,
+                image_format=split_model_params.image_format,
                 image_layout=exporter_params.image_layout,
                 feature_layout=exporter_params.feature_layout,
             )

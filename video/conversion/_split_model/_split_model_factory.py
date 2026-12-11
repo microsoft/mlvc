@@ -15,6 +15,7 @@ from ..types import (
     BundleManifest,
     ConversionMetadata,
     GaussianCoderPmf,
+    ImageFormat,
     ModelManifest,
     RuntimeParams,
     ScaleDecoderType,
@@ -32,8 +33,11 @@ def split_full_model(
     use_encoder: bool = True,
     use_decoder: bool = True,
     conversion_metadata: ConversionMetadata | None = None,
+    *,
+    image_format: ImageFormat = ImageFormat.YUV444_FP16,
     **kwargs,
 ) -> BaseSplitModel:
+    image_format = ImageFormat(image_format)
 
     downsample_latent = full_model.model_params.downsample_latent
     if model_width % downsample_latent != 0:
@@ -59,6 +63,9 @@ def split_full_model(
             f"Split type '{split_type}' is not available. The module '_{split_type}' could not be imported: {e}"
         )
 
+    if image_format not in SplitModel.SUPPORTED_IMAGE_FORMATS:
+        raise ValueError(f"Split model {split_type!r} does not support image format {image_format.value!r}")
+
     model_parts = kwargs.pop("model_parts", None)
     scale_decoder = kwargs.pop("scale_decoder", None)
     return SplitModel(
@@ -68,6 +75,7 @@ def split_full_model(
         runtime_params=runtime_params,
         model_width=model_width,
         model_height=model_height,
+        image_format=image_format,
         use_encoder=use_encoder,
         use_decoder=use_decoder,
         conversion_metadata=conversion_metadata,
@@ -174,6 +182,7 @@ def load_split_model(
         runtime_params=runtime_params,
         model_width=split_model_params.model_width,
         model_height=split_model_params.model_height,
+        image_format=split_model_params.image_format,
         use_encoder=use_encoder,
         use_decoder=use_decoder,
         conversion_metadata=conversion_metadata,

@@ -75,12 +75,14 @@ class ComputeBenchmarkMetricApp(BaseApp):
             decoder_filename_format=config.get("decoder_filename_format"),
             decoder_format=config.get("decoder_format"),
             decoder_compression_options=config.get("decoder_compression_options"),
+            decoder_upscaler=config.get("decoder_upscaler") or None,
             verbose=config.get("verbose", 0),
             verbose_json=config.get("verbose_json", False),
             precomputed_masks_path=self.resolve_path(config.get("precomputed_masks_path"), default_source="data_mount"),
         )
 
         params.i_frame_q_index_list, params.p_frame_q_index_list = self._get_q_index_lists(config)
+        self._prepare_decoder_params(testset_name, config, params)
 
         clip_metrics = self.resolve_path(config.get("clip_metrics"), default_source="checkpoints_mount")
         if not clip_metrics:
@@ -143,7 +145,9 @@ class ComputeBenchmarkMetricApp(BaseApp):
             calc_ssim=decoder_config.get("calc_ssim", encoder_params.calc_ssim),
             calc_ssim_rgb=decoder_config.get("calc_ssim_rgb", encoder_params.calc_ssim_rgb),
             calc_vif=decoder_config.get("calc_vif", encoder_params.calc_vif),
+            calc_lpips=decoder_config.get("calc_lpips", encoder_params.calc_lpips),
             calc_grid_artifacts=decoder_config.get("calc_grid_artifacts", encoder_params.calc_grid_artifacts),
+            calc_deqa_score_rgb=decoder_config.get("calc_deqa_score_rgb", encoder_params.calc_deqa_score_rgb),
             calc_simple_vqa=decoder_config.get("calc_simple_vqa", False),
             frame_rate=decoder_config.get("frame_rate", encoder_params.frame_rate),
             use_i_frame_model=encoder_params.use_i_frame_model,
