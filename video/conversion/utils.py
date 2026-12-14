@@ -269,7 +269,6 @@ def get_model_type_extension(model_type: ModelType) -> str:
         ModelType.TORCH: "torch",
         ModelType.ONNX: "onnx",
         ModelType.COREML: "mlpackage",
-        ModelType.OPENVINO: "xml",
     }
     if model_type not in extensions:
         raise ValueError(f"Unsupported model type: {model_type}")

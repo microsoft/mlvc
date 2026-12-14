@@ -40,20 +40,18 @@ from conversion.const import (
     DEFAULT_TEST_Q_INDEX_LIST,
 )
 from conversion.types import (
+    ComputeUnit,
     ConversionMetadata,
-    CoremlComputeUnits,
     ImageFormat,
     MlvcVersion,
     ModelPrecision,
     ModelType,
     OnnxExecutionProvider,
-    OpenvinoDevice,
     PaddingDirection,
     PaddingMode,
     RuntimeParams,
     ScaleDecoderType,
     TargetDevice,
-    TorchDevice,
 )
 
 
@@ -95,11 +93,11 @@ def _add_common_arguments(parser: argparse.ArgumentParser):
 def _add_runtime_arguments(parser: argparse.ArgumentParser | argparse._ArgumentGroup) -> None:
     default_value = RuntimeParams()
     parser.add_argument(
-        "--coreml-compute-units",
-        type=CoremlComputeUnits,
-        choices=[v.value for v in CoremlComputeUnits],
-        default=default_value.coreml_compute_units.value,
-        help="Compute units to use for model inference",
+        "--compute-unit",
+        type=ComputeUnit,
+        choices=[v.value for v in ComputeUnit],
+        default=default_value.compute_unit.value,
+        help="Compute unit to use for model inference",
     )
     parser.add_argument(
         "--coreml-fast-prediction",
@@ -113,32 +111,6 @@ def _add_runtime_arguments(parser: argparse.ArgumentParser | argparse._ArgumentG
         choices=[x.value for x in OnnxExecutionProvider],
         default=default_value.onnx_execution_provider.value,
         help="Execution provider for ONNX models",
-    )
-    parser.add_argument(
-        "--torch-device",
-        type=TorchDevice,
-        choices=[v.value for v in TorchDevice],
-        default=default_value.torch_device.value,
-        help="Device to use for PyTorch models",
-    )
-    parser.add_argument(
-        "--openvino-device",
-        type=OpenvinoDevice,
-        choices=[x.value for x in OpenvinoDevice],
-        default=default_value.openvino_device.value,
-        help="Device to use for OpenVINO models",
-    )
-    parser.add_argument(
-        "--openvino-enable-profiling",
-        action=argparse.BooleanOptionalAction,
-        default=default_value.openvino_enable_profiling,
-        help="Enable profiling for OpenVINO models",
-    )
-    parser.add_argument(
-        "--openvino-use-onnx",
-        action=argparse.BooleanOptionalAction,
-        default=default_value.openvino_use_onnx,
-        help="Use ONNX model files",
     )
 
 
@@ -406,13 +378,9 @@ def _add_benchmark_arguments(parser: argparse.ArgumentParser):
 def _extract_runtime_params(args: dict[str, Any]) -> RuntimeParams:
     kwargs = {}
     for k in [
-        "coreml_compute_units",
+        "compute_unit",
         "coreml_fast_prediction",
         "onnx_execution_provider",
-        "torch_device",
-        "openvino_device",
-        "openvino_enable_profiling",
-        "openvino_use_onnx",
     ]:
         if k in args:
             kwargs[k] = args.pop(k)
@@ -826,18 +794,18 @@ def _test_model(
     )
     if test_command == TestCommand.VALIDATE_CONVERSION:
         res = model_tester.validate_conversion(**kwargs)
-        print_runtime_params(runtime_params)
+        print_runtime_params(runtime_params, model_type=split_model.model_type)
         print_validate_conversion_results(res)
     elif test_command == TestCommand.PROFILE:
         output_path = kwargs.pop("output_path")
         res = model_tester.profile(**kwargs)
-        print_runtime_params(runtime_params)
+        print_runtime_params(runtime_params, model_type=split_model.model_type)
         print_profile_results(res)
         if output_path is not None:
             _save_json(dataclasses.asdict(res), output_path)
     elif test_command == TestCommand.BENCHMARK:
         res = model_tester.benchmark(**kwargs)
-        print_runtime_params(runtime_params)
+        print_runtime_params(runtime_params, model_type=split_model.model_type)
         print_benchmark_results(res)
     elif test_command == TestCommand.RUN_VALIDATION_TEST:
         anchor_path = Path(kwargs.pop("anchor_path"))
@@ -851,7 +819,7 @@ def _test_model(
             output_data_dir.mkdir(parents=True, exist_ok=True)
 
         res = model_tester.run_validation_test(output_data_dir=output_data_dir, **kwargs)
-        print_runtime_params(runtime_params)
+        print_runtime_params(runtime_params, model_type=split_model.model_type)
         print_validation_test_results(res, anchor_path, job_outputs_dir)
         _save_json(dataclasses.asdict(res), output_path / f"{output_name}.json")
     else:
@@ -954,21 +922,21 @@ if __name__ == "__main__":
             if run_validate_conversion:
                 print("Validating conversion...")
                 res = model_tester.validate_conversion()
-                print_runtime_params(runtime_params)
+                print_runtime_params(runtime_params, model_type=split_model.model_type)
                 print_validate_conversion_results(res)
                 _save_json(dataclasses.asdict(res), model_path / "validate_conversion.json")
 
             if run_profile:
                 print("Profiling...")
                 res = model_tester.profile()
-                print_runtime_params(runtime_params)
+                print_runtime_params(runtime_params, model_type=split_model.model_type)
                 print_profile_results(res)
                 _save_json(dataclasses.asdict(res), model_path / "profile.json")
 
             if run_benchmark:
                 print("Benchmarking...")
                 res = model_tester.benchmark()
-                print_runtime_params(runtime_params)
+                print_runtime_params(runtime_params, model_type=split_model.model_type)
                 print_benchmark_results(res)
                 _save_json(dataclasses.asdict(res), model_path / "benchmark.json")
 

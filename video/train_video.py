@@ -3,6 +3,7 @@
 
 import contextlib
 import logging
+import math
 import numbers
 import random
 from collections.abc import Callable, Iterable, Sequence
@@ -460,7 +461,7 @@ class TrainVideoApp(BaseTrainVideoApp):
           The two are ambiguous together: a top-level value cannot be safely
           inherited (different sources may need different restored targets,
           or none at all), so we require the per-source declaration.
-        - All sources must agree on target presence: either every source
+        - All active sources must agree on target presence: either every active source
           declares a non-empty real `target_path`, or none do. Mixed batches
           would emit a `target_video` key for some samples and not others,
           which crashes PyTorch's default_collate (KeyError on heterogeneous
@@ -491,30 +492,28 @@ class TrainVideoApp(BaseTrainVideoApp):
         patch_w, patch_h = config["patch_size"]
         desired_length = config.get("desired_length")
 
-        datasets = []
-        weights = []
-
         raw_data_sources = config.get("data_sources")
-        if raw_data_sources is None:
-            data_sources = {"dataset": config}
-        else:
-            self._validate_data_sources_target_path(config, raw_data_sources)
-            data_sources = raw_data_sources
-
-        for ds in data_sources.values():
-            datasets.append(self.create_video_dataset(ds, patch_w, patch_h, config))
-            weights.append(ds.get("weight"))
-
-        if len(datasets) == 0:
-            raise ValueError("No data sources is defined")
-        if desired_length is None and len(datasets) == 1:
-            return datasets[0]
-
+        data_sources = {"dataset": config} if raw_data_sources is None else raw_data_sources
+        weights = [ds.get("weight") for ds in data_sources.values()]
         if all(w is None for w in weights):
             weights = None
         elif any(w is None for w in weights):
             raise ValueError("Either all or no datasets must have weights specified")
+        elif raw_data_sources is not None:
+            for name, ds in data_sources.items():
+                w = ds["weight"]
+                if not isinstance(w, numbers.Real) or not math.isfinite(w) or w < 0:
+                    raise ValueError(f"Data source {name!r} weight must be finite and non-negative, got {w!r}")
+            data_sources = {name: ds for name, ds in data_sources.items() if ds["weight"] > 0}
+            weights = [ds["weight"] for ds in data_sources.values()]
 
+        if not data_sources:
+            raise ValueError("No active data sources are defined")
+        if raw_data_sources is not None:
+            self._validate_data_sources_target_path(config, data_sources)
+        datasets = [self.create_video_dataset(ds, patch_w, patch_h, config) for ds in data_sources.values()]
+        if desired_length is None and len(datasets) == 1:
+            return datasets[0]
         if weights is None and desired_length is None:
             return torch.utils.data.ConcatDataset(datasets)
 
@@ -1320,7 +1319,7 @@ class TrainVideoApp(BaseTrainVideoApp):
         for frame_idx in self.cascade_frame_ranges:
             is_last = frame_idx == self.cascade_frame_ranges[-1]
             if not is_last and self.rank >= 0:
-                context = self.model.no_sync()  # ty: ignore[call-non-callable]
+                context = self.model.no_sync()  # ty: ignore[not-callable]
             else:
                 context = contextlib.nullcontext()
 

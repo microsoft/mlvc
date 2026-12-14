@@ -2,10 +2,10 @@
 # Licensed under the MIT license.
 
 import os
-import platform
 import sys
 from pathlib import Path
 
+from ._runtime import detect_onnx_npu_target_device
 from .types import ModelType, TargetDevice
 
 DEFAULT_JOB_OUTPUTS_DIR = os.environ.get("VIDEO_JOB_OUTPUTS_DIR", "~/mlvc/job-outputs/")
@@ -26,25 +26,14 @@ DEFAULT_NUM_CLIPS_LIMIT = 5
 DEFAULT_TEST_Q_INDEX_LIST = [0, 21, 42, 63]
 DEFAULT_ANCHOR_PATH = "benchmark_test/anchor/vcd/960x540_30fps/intel_hw_hevc-v1.json"
 
-DEFAULT_MODEL_TYPE = ModelType.ONNX
-if sys.platform == "darwin":
-    # Apple
-    DEFAULT_MODEL_TYPE = ModelType.COREML
-elif sys.platform == "win32" and platform.machine() == "AMD64":
-    # Intel
-    DEFAULT_MODEL_TYPE = ModelType.OPENVINO
-elif sys.platform == "win32" and platform.machine() == "ARM64":
-    # Qualcomm
-    DEFAULT_MODEL_TYPE = ModelType.ONNX
+DEFAULT_MODEL_TYPE = ModelType.COREML if sys.platform == "darwin" else ModelType.ONNX
 
 
 def get_default_target_device(model_type: ModelType) -> TargetDevice:
     if model_type == ModelType.COREML:
         return TargetDevice.APPLE
     elif model_type == ModelType.ONNX:
-        return TargetDevice.QUALCOMM
-    elif model_type == ModelType.OPENVINO:
-        return TargetDevice.INTEL
+        return detect_onnx_npu_target_device()
     elif model_type == ModelType.TORCH:
         return TargetDevice.GENERIC
     raise ValueError(f"Unknown model type: {model_type}")

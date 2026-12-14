@@ -12,7 +12,7 @@ from azure.core.exceptions import ResourceNotFoundError
 from tqdm import tqdm
 
 from ._frame_loop import FrameLoop, aggregate_frame_loop_results
-from ._model_profile import aggregate_op_profile, profile_coreml_model
+from ._model_profile import profile_coreml_model
 from ._powermetrics import PowerMetricsCollector
 from ._split_model import BaseSplitModel
 from .const import (
@@ -75,31 +75,7 @@ class ModelTester:
             for model_part_id, model_part in self._split_model.model_parts.items():
                 profiles[model_part_id] = profile_coreml_model(
                     model_part.model,
-                    coreml_compute_units=runtime_params.coreml_compute_units,
-                )
-        elif model_type == ModelType.OPENVINO:
-            # Run OpenVINO model to collect profiling data
-            test_video_path, image_width, image_height = get_default_test_video(
-                self._split_model.split_model_params.model_width,
-                self._split_model.split_model_params.model_height,
-            )
-            loop = FrameLoop(
-                split_model=self._split_model,
-                video_path=test_video_path,
-                image_width=image_width,
-                image_height=image_height,
-                frame_count=48,
-                test_data_dir=self._test_data_dir,
-            )
-            loop_results = loop.run(q_index=42, progress_bar=False, collect_profiling_info=True)
-
-            frame_results = loop_results.frames[-1]  # TODO: aggregate?
-            for model_part_id, op_profile in frame_results.op_profiles.items():
-                if len(op_profile) == 0:
-                    continue
-                profiles[model_part_id] = ModelProfile(
-                    operations=op_profile,
-                    op_stats=aggregate_op_profile(op_profile),
+                    compute_unit=runtime_params.compute_unit,
                 )
         else:
             print(f"Warn: Model type {model_type} not supported for profiling.")
@@ -149,8 +125,9 @@ class ModelTester:
         with powermetrics.set_context("wait_after_loop"):
             print("Waiting 2 seconds after the frame loop ...")
             time.sleep(2)
-        powermetrics.stop()
-        print("Powermetrics collection finished.")
+        if collect_powermetrics:
+            powermetrics.stop()
+            print("Powermetrics collection finished.")
 
         return BenchmarkResults(
             frame_loop_params=loop_results.params,

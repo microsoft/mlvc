@@ -9,6 +9,7 @@ import torch
 from PIL import Image
 
 from src.datasets.video_dataset import FastVideoFolder
+from train_video import TrainVideoApp
 
 
 def _write_sequence(root, size, value):
@@ -215,3 +216,44 @@ def test_random2_defaults_to_uniform_frame_distance(tmp_path):
     for _ in range(20):
         first, second = dataset._sample_frame_indices_random2(10).tolist()
         assert 1 <= abs(second - first) <= 3
+
+
+def test_zero_weight_source_is_not_validated_or_opened(tmp_path):
+    source, _ = _write_sequence(tmp_path / "input", (32, 32), 50)
+    target, _ = _write_sequence(tmp_path / "target", (32, 32), 170)
+    app = TrainVideoApp()
+    app._config = {
+        "train": {
+            "dataset": {
+                "patch_size": [32, 32],
+                "n_frames": 2,
+                "random_flip": False,
+                "desired_length": 5,
+                "data_sources": {
+                    "disabled": {"weight": 0, "path": str(tmp_path / "absent.json")},
+                    "active": {"weight": 1, "path": str(source), "target_path": str(target)},
+                },
+            }
+        }
+    }
+    dataset = app.create_train_dataset()
+    assert len(dataset) == 5
+    assert "target_video" in dataset[0]
+
+
+@pytest.mark.parametrize(
+    "weights,error",
+    [
+        ([0, 0], "active"),
+        ([-1, 1], "non-negative"),
+        ([float("nan"), 1], "finite"),
+        ([float("inf"), 1], "finite"),
+        ([0, None], "all or no"),
+    ],
+)
+def test_invalid_source_weights_fail_before_loading(weights, error):
+    app = TrainVideoApp()
+    sources = {str(i): {"weight": w} for i, w in enumerate(weights)}
+    app._config = {"train": {"dataset": {"patch_size": [32, 32], "data_sources": sources}}}
+    with pytest.raises(ValueError, match=error):
+        app.create_train_dataset()

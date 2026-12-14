@@ -26,13 +26,12 @@ class OnnxExporter(BaseExporter):
         self,
         *,
         target_device: TargetDevice,
-        model_type: ModelType = ModelType.ONNX,
         opset_version: int = 19,
         optimization_passes: list[str] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(
-            model_type=model_type,
+            model_type=ModelType.ONNX,
             target_device=target_device,
             **kwargs,
         )

@@ -14,6 +14,7 @@ from ._print_utils import (
     print_validate_conversion_results,
     print_validation_test_results,
 )
+from ._runtime import has_onnx_device, resolve_onnx_runtime
 from ._split_model import load_split_model, split_full_model
 
 try:

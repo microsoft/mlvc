@@ -271,7 +271,7 @@ uv run convert.py test --model-path ./output/models/dmc61sbr_reglu-psnr_v1/corem
 uv run convert.py test --model-path ./output/models/dmc61sbr_reglu-psnr_v1/coreml-apple/960x544 benchmark
 
 # Example 4: Benchmark on GPU
-uv run convert.py test --model-path ./output/models/dmc61sbr_reglu-psnr_v1/coreml-apple/960x544 --coreml-compute-units gpu benchmark
+uv run convert.py test --model-path ./output/models/dmc61sbr_reglu-psnr_v1/coreml-apple/960x544 --compute-unit gpu benchmark
 
 # Example 5: Run validation test (calculate BD-rate against anchor)
 uv run convert.py test --model-path ./output/models/dmc61sbr_reglu-psnr_v1/coreml-apple/960x544 run_validation_test

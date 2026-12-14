@@ -1,8 +1,8 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-import importlib
 import shutil
+import sys
 import tarfile
 import tempfile
 import time
@@ -13,9 +13,17 @@ from typing import Any, NamedTuple
 import numpy as np
 import torch
 
+from ._runtime import (
+    ONNX_EP_SPECS,
+    find_ep_devices,
+    has_cuda_gpu,
+    resolve_onnx_runtime,
+    resolve_torch_device,
+    select_ep_device,
+    to_coreml_compute_units,
+)
 from .types import (
-    CoremlComputeUnits,
-    ModelOpProfile,
+    ComputeUnit,
     ModelPartMetadata,
     ModelPrecision,
     ModelType,
@@ -32,6 +40,8 @@ class ModelWrapper:
         model: Any,
         metadata: ModelPartMetadata,
         runtime_params: RuntimeParams,
+        *,
+        torch_device: torch.device | None = None,
     ) -> None:
         self._model_type = model_type
         self._model = model
@@ -40,6 +50,12 @@ class ModelWrapper:
         self._input_type = namedtuple("ModelWrapperInput", [field.name for field in metadata.input_fields])
         self._output_type = namedtuple("ModelWrapperOutput", [field.name for field in metadata.output_fields])
         self._inference_time = 0.0
+        self._torch_device = torch_device
+        if self._torch_device is None and model_type == ModelType.TORCH and isinstance(model, torch.nn.Module):
+            tensor = next(model.parameters(), None)
+            if tensor is None:
+                tensor = next(model.buffers(), None)
+            self._torch_device = tensor.device if tensor is not None else torch.device("cpu")
         self._coreml_image_inputs: set[str] = set()
         if model_type == ModelType.COREML and hasattr(model, "get_spec"):
             spec = model.get_spec()
@@ -64,14 +80,13 @@ class ModelWrapper:
         if function_name is not None and model_type != ModelType.COREML:
             raise ValueError("Function name is only supported for CoreML models")
 
+        torch_device: torch.device | None = None
         if model_type == ModelType.ONNX:
             model = _load_onnx_model(model_path, runtime_params)
         elif model_type == ModelType.COREML:
             model = _load_coreml_model(model_path, runtime_params, function_name)
-        elif model_type == ModelType.OPENVINO:
-            model = _load_openvino_model(model_path, runtime_params)
         elif model_type == ModelType.TORCH:
-            model = _load_torch_model(model_path, runtime_params)
+            model, torch_device = _load_torch_model(model_path, runtime_params)
         else:
             raise NotImplementedError(f"Model type {model_type} not implemented")
 
@@ -80,6 +95,7 @@ class ModelWrapper:
             model=model,
             metadata=metadata,
             runtime_params=runtime_params,
+            torch_device=torch_device,
         )
         return wrapper
 
@@ -94,21 +110,17 @@ class ModelWrapper:
         )
 
         # Predict
+        if self._model_type == ModelType.TORCH:
+            _sync_torch_device(self._torch_device)
         predict_start = time.perf_counter()
         if self._model_type == ModelType.TORCH:
             model_outputs = self._model(**model_inputs._asdict())._asdict()
+            _sync_torch_device(self._torch_device)
         elif self._model_type == ModelType.ONNX:
             model_outputs = self._model.run(None, model_inputs._asdict())
             model_outputs = self._output_type(*model_outputs)._asdict()
         elif self._model_type == ModelType.COREML:
             model_outputs = self._model.predict(model_inputs._asdict())
-        elif self._model_type == ModelType.OPENVINO:
-            model_outputs = self._model.infer(
-                model_inputs._asdict(),
-                share_inputs=True,
-                share_outputs=True,
-            )
-            model_outputs = self._output_type(*[v for v in model_outputs.values()])._asdict()
         else:
             raise NotImplementedError(f"Model type {self._model_type} not implemented")
         self._inference_time = time.perf_counter() - predict_start
@@ -149,12 +161,15 @@ class ModelWrapper:
             value = np.ascontiguousarray(value.transpose(0, 2, 3, 1))
 
         if self._model_type == ModelType.TORCH:
-            return torch.from_numpy(value)
+            tensor = torch.from_numpy(value)
+            if self._torch_device is not None and tensor.device != self._torch_device:
+                tensor = tensor.to(self._torch_device)
+            return tensor
         return value
 
     def _transform_output(self, value, layout: TensorLayout | None) -> np.ndarray:
         if isinstance(value, torch.Tensor):
-            value = value.numpy()
+            value = value.detach().cpu().numpy()
         elif self._model_type == ModelType.COREML and not isinstance(value, np.ndarray):
             from PIL import Image
 
@@ -195,122 +210,77 @@ class ModelWrapper:
         return self._inference_time
 
     @property
-    def op_profile(self) -> list[ModelOpProfile]:
-        res: list[ModelOpProfile] = []
-        if self._model_type == ModelType.OPENVINO:
-            for p in self._model.profiling_info:
-                preferred_compute_device = self._runtime_params.openvino_device.value
-                res.append(
-                    ModelOpProfile(
-                        operator_type=p.node_type,
-                        cost=1e3 * p.real_time.total_seconds(),
-                        preferred_compute_device=preferred_compute_device,
-                        operator_name=p.node_name,
-                        status=p.status.name,
-                        exec_type=p.exec_type,
-                        real_time=p.real_time.total_seconds(),
-                        cpu_time=p.cpu_time.total_seconds(),
-                    )
-                )
-        return res
+    def runtime_params(self) -> RuntimeParams:
+        return self._runtime_params
 
 
-_PLUGIN_EP_MODULES = {
-    "OpenVINOExecutionProvider": "onnxruntime_ep_openvino",
-    "QNNExecutionProvider": "onnxruntime_qnn",
-}
+_CUDA_DLLS_PRELOADED = False
 
 
 def _load_onnx_model(model_path: Path | str, runtime_params: RuntimeParams):
-    print(f"Loading ONNX model from {model_path} with execution provider {runtime_params.onnx_execution_provider}")
+    global _CUDA_DLLS_PRELOADED
     import onnxruntime as ort
+
+    provider, compute_unit = resolve_onnx_runtime(
+        runtime_params.onnx_execution_provider,
+        runtime_params.compute_unit,
+    )
+    provider_name = ONNX_EP_SPECS[provider].ort_name
+    print(f"Loading ONNX model from {model_path} with execution provider {provider.value} ({compute_unit.value})")
 
     sess_options = ort.SessionOptions()
     # sess_options.intra_op_num_threads = 1  # To match roottools results
     # sess_options.log_severity_level = 0
 
-    provider_name = "CPUExecutionProvider"
     provider_options: dict[str, str] = {}
-    if runtime_params.onnx_execution_provider == OnnxExecutionProvider.CPU:
+    if provider == OnnxExecutionProvider.CPU:
         sess_options.execution_mode = ort.ExecutionMode.ORT_PARALLEL
         sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    elif runtime_params.onnx_execution_provider == OnnxExecutionProvider.CUDA:
-        provider_name = "CUDAExecutionProvider"
-    elif runtime_params.onnx_execution_provider == OnnxExecutionProvider.DIRECTML:
-        # Need to disable all optimizations to have valid results
-        sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        sess_options.enable_mem_pattern = False
+    elif provider in (OnnxExecutionProvider.OPENVINO, OnnxExecutionProvider.QNN):
         sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-
-        provider_name = "DmlExecutionProvider"
-        provider_options = {
-            "disable_metacommands": "true",
-            "performance_preference": "high_performance",
-            "device_filter": "gpu",
-        }
-    elif runtime_params.onnx_execution_provider == OnnxExecutionProvider.OPENVINO:
-        sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-
-        provider_name = "OpenVINOExecutionProvider"
-    elif runtime_params.onnx_execution_provider == OnnxExecutionProvider.QNN:
-        sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-        sess_options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-
-        provider_name = "QNNExecutionProvider"
-        provider_options = {
-            "htp_performance_mode": "burst",
-            "htp_graph_finalization_optimization_mode": "3",
-        }
-    elif runtime_params.onnx_execution_provider == OnnxExecutionProvider.COREML:
-        sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-
-        provider_name = "CoreMLExecutionProvider"
-        provider_options = {
-            "ModelFormat": "MLProgram",
-            "MLCoremlComputeUnits": "CPUAndNeuralEngine",
-            "RequireStaticInputShapes": "1",
-            "SpecializationStrategy": "FastPrediction",
-        }
-    else:
-        raise NotImplementedError(f"Unsupported onnx backend: {runtime_params.onnx_execution_provider}")
+        if compute_unit == ComputeUnit.NPU:
+            sess_options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+            if provider == OnnxExecutionProvider.QNN:
+                provider_options = {
+                    "htp_performance_mode": "burst",
+                    "htp_graph_finalization_optimization_mode": "3",
+                }
 
     provider_options.update(runtime_params.onnx_provider_options)
-    if provider_name in _PLUGIN_EP_MODULES and provider_name not in ort.get_available_providers():
-        plugin = importlib.import_module(_PLUGIN_EP_MODULES[provider_name])
-        ort.register_execution_provider_library(provider_name, plugin.get_library_path())
 
-    # When the plugin EP system is available (onnxruntime >= 1.24),
-    # prefer add_provider_for_devices() over the legacy providers list.
-    # Fall back to the legacy path if the EP is available as a provider but not as a device
-    # (e.g. CUDA in onnxruntime-gpu). Plugin EPs would silently run on CPU there.
     providers: list | None = None
-    if hasattr(ort, "get_ep_devices"):
-        ep_device_type = {
-            "CPUExecutionProvider": ort.OrtHardwareDeviceType.CPU,
-            "CUDAExecutionProvider": ort.OrtHardwareDeviceType.GPU,
-            "DmlExecutionProvider": ort.OrtHardwareDeviceType.GPU,
-            "OpenVINOExecutionProvider": ort.OrtHardwareDeviceType.NPU,
-            "QNNExecutionProvider": ort.OrtHardwareDeviceType.NPU,
-            "CoreMLExecutionProvider": ort.OrtHardwareDeviceType.NPU,
-        }[provider_name]
-        ep_devices = [d for d in ort.get_ep_devices() if d.ep_name == provider_name and d.device.type == ep_device_type]
-        if ep_devices:
-            sess_options.add_provider_for_devices(ep_devices, provider_options)
-        elif provider_name in ort.get_available_providers() and provider_name not in _PLUGIN_EP_MODULES:
-            providers = [(provider_name, provider_options)]
-        else:
-            raise RuntimeError(f"Requested EP {provider_name} not found in available EP devices or providers")
-    else:
-        if provider_name not in ort.get_available_providers():
-            raise RuntimeError(f"{provider_name} is not available")
+    ep_devices = find_ep_devices(provider, compute_unit)
+    if ep_devices:
+        device = select_ep_device(ep_devices, compute_unit)
+        sess_options.add_provider_for_devices([device], provider_options)
+    elif provider == OnnxExecutionProvider.CUDA and compute_unit == ComputeUnit.GPU and has_cuda_gpu():
+        # Built-in CUDA EP in onnxruntime-gpu may be listed in available providers without an EP device entry.
         providers = [(provider_name, provider_options)]
+    else:
+        raise RuntimeError(f"Requested ONNX EP {provider_name} ({compute_unit.value}) not found in available devices")
+
+    if (
+        provider == OnnxExecutionProvider.CUDA
+        and not _CUDA_DLLS_PRELOADED
+        and sys.platform.startswith("linux")
+        and hasattr(ort, "preload_dlls")
+    ):
+        ort.preload_dlls(msvc=False)
+        _CUDA_DLLS_PRELOADED = True
 
     model = ort.InferenceSession(
         str(model_path),
         sess_options=sess_options,
         providers=providers,
+        enable_fallback=False,
     )
-    print(f"Loading ONNX model from {model_path} with execution provider {runtime_params.onnx_execution_provider} done")
+    active_providers = model.get_providers()
+    if not active_providers or active_providers[0] != provider_name:
+        raise RuntimeError(
+            f"Requested ONNX EP {provider_name} ({compute_unit.value}) is not active; "
+            f"session providers: {active_providers}"
+        )
+    print(f"Loading ONNX model from {model_path} with execution provider {provider.value} ({compute_unit.value}) done")
     return model
 
 
@@ -321,12 +291,7 @@ def _load_coreml_model(
 ):
     import coremltools as ct
 
-    compute_units = {
-        CoremlComputeUnits.CPU: ct.ComputeUnit.CPU_ONLY,
-        CoremlComputeUnits.GPU: ct.ComputeUnit.CPU_AND_GPU,
-        CoremlComputeUnits.NPU: ct.ComputeUnit.CPU_AND_NE,
-        CoremlComputeUnits.ALL: ct.ComputeUnit.ALL,
-    }[runtime_params.coreml_compute_units]
+    compute_units = to_coreml_compute_units(runtime_params.compute_unit)
     optimization_hints = {}
     if runtime_params.coreml_fast_prediction:
         optimization_hints["specializationStrategy"] = ct.SpecializationStrategy.FastPrediction
@@ -351,28 +316,18 @@ def _load_coreml_model(
     return model
 
 
-def _load_openvino_model(model_path: Path | str, runtime_params: RuntimeParams):
-    import openvino as ov
-
-    config = {}
-    if runtime_params.openvino_enable_profiling:
-        config[ov.properties.enable_profiling] = True
-
-    load_model_path = (
-        Path(model_path) if not runtime_params.openvino_use_onnx else Path(model_path).with_suffix(".onnx")
-    )
-
-    core = ov.Core()
-    compiled_model = core.compile_model(
-        model=load_model_path,
-        device_name=runtime_params.openvino_device.value.upper(),
-        config=config,
-    )
-    infer_request = compiled_model.create_infer_request()
-    return infer_request
+def _sync_torch_device(device: torch.device | None) -> None:
+    if device is None:
+        return
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "mps":
+        torch.mps.synchronize()
 
 
-def _load_torch_model(model_path: Path | str, runtime_params: RuntimeParams):
+def _load_torch_model(model_path: Path | str, runtime_params: RuntimeParams) -> tuple[Any, torch.device]:
+    device = resolve_torch_device(runtime_params.compute_unit)
     model = torch.load(str(model_path), weights_only=False)
-    model = model.to(torch.device(runtime_params.torch_device.value))
+    model = model.to(device)
     model.eval()
+    return model, device

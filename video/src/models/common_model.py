@@ -566,9 +566,9 @@ class CompressionModel(nn.Module):
         """NPU: Estimate second part of params (from first part of y_hat)"""
         params_1 = torch.cat((y_hat_0, params_0), dim=1)
         if update_scales:
-            scales_1, means_1 = self.y_spatial_prior(params_1, **kwargs).chunk(2, 1)  # ty: ignore[call-non-callable]
+            scales_1, means_1 = self.y_spatial_prior(params_1, **kwargs).chunk(2, 1)  # ty: ignore[not-callable]
         else:
-            means_1 = self.y_spatial_prior(params_1, **kwargs)  # ty: ignore[call-non-callable]
+            means_1 = self.y_spatial_prior(params_1, **kwargs)  # ty: ignore[not-callable]
             scales_1 = None
 
         return {

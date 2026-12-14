@@ -55,15 +55,6 @@ def exporter_factory(
             feature_layout=feature_layout,
             **kwargs,
         )
-    elif model_type == ModelType.OPENVINO:
-        from ._openvino_exporter import OpenvinoExporter
-
-        return OpenvinoExporter(
-            target_device=target_device,
-            image_layout=image_layout,
-            feature_layout=feature_layout,
-            **kwargs,
-        )
     elif model_type == ModelType.TORCH:
         from ._torch_exporter import TorchExporter
 

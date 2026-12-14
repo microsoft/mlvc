@@ -24,7 +24,6 @@ from .types import (
     FrameMetrics,
     FrameType,
     ModelData,
-    ModelOpProfile,
     ModelPartId,
     PaddingDirection,
     PaddingMode,
@@ -91,7 +90,6 @@ class FrameLoop:
         include_bitstream_overhead: bool = DEFAULT_INCLUDE_BITSTREAM_OVERHEAD,
         metrics_bit_depth: int = DEFAULT_METRICS_BIT_DEPTH,
         output_model_data: bool = False,
-        collect_profiling_info: bool = False,
         progress_bar: bool = True,
         save_debug_data: bool = False,
         save_yuv: bool = False,
@@ -312,12 +310,6 @@ class FrameLoop:
             else:
                 decoder_output = None
 
-            # Collect profiling info
-            op_profiles: dict[ModelPartId, list[ModelOpProfile]] = {}
-            if collect_profiling_info:
-                for model_part_id, model_part in self._split_model.model_parts.items():
-                    op_profiles[model_part_id] = model_part.op_profile
-
             # Calculate metrics and save frame results
             assert reconstructed_frame is not None
             metrics = self._calc_frame_metrics(
@@ -340,7 +332,6 @@ class FrameLoop:
                 rate_control_info=rate_control_info,
                 metrics=metrics,
                 timers={"FrameLoopTotal": loop_time},
-                op_profiles=op_profiles,
             )
 
             # Save debug data
@@ -509,7 +500,6 @@ def _build_dropped_frame_result(
         rate_control_info=None,
         metrics=metrics,
         timers={},
-        op_profiles={},
     )
 
 

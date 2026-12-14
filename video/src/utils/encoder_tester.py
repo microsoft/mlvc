@@ -726,11 +726,11 @@ class EncoderTestTaskProcessor:
 
             # Encode + GPU decode in AMP fp16, then ANE-decode the same latent with the ANE DPB.
             with torch.autocast(device_type=device_type, dtype=torch.float16):
-                c_result = p_model.compress_core(x, dpb_gpu, q_index, fa_idx)  # ty: ignore[call-non-callable]
+                c_result = p_model.compress_core(x, dpb_gpu, q_index, fa_idx)  # ty: ignore[not-callable]
             dpb_gpu = c_result["dpb"]
 
             with ane_simulation(exact_conv=params.ane_exact_conv):
-                x_hat_ane, _, dpb_ane, _, _ = p_model.decode_core(  # ty: ignore[call-non-callable]
+                x_hat_ane, _, dpb_ane, _, _ = p_model.decode_core(  # ty: ignore[not-callable]
                     dpb_ane, q_index, fa_idx, z_hat=c_result["z_hat"], y_res_q=c_result["y_raw"]
                 )
 
@@ -1072,7 +1072,7 @@ class EncoderTestTaskProcessor:
                 )
             )
 
-            result = model.compress(x, **c_args, calc_bits_estimates=params.calc_bits_estimates)  # ty: ignore[call-non-callable]
+            result = model.compress(x, **c_args, calc_bits_estimates=params.calc_bits_estimates)  # ty: ignore[not-callable]
 
             bit_stream_list = result.pop("bit_stream")
 
@@ -1117,7 +1117,7 @@ class EncoderTestTaskProcessor:
                         q_index_override=q_index_override,
                     )
                 )
-                d_result = model.decompress(  # ty: ignore[call-non-callable]
+                d_result = model.decompress(  # ty: ignore[not-callable]
                     bit_stream_list if can_batch_decode else bit_stream_list[0],
                     height=x.shape[-2],
                     width=x.shape[-1],

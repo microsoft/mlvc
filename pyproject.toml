@@ -18,10 +18,9 @@ dependencies = [
     "onnxscript",
     "onnxconverter_common",
     "coremltools",
-    "openvino; sys_platform != 'darwin' and (platform_machine == 'x86_64' or platform_machine == 'AMD64')",
-    # ONNX Runtime (onnxruntime-gpu 1.27+ needs CUDA 13; torch uses CUDA 12)
-    "onnxruntime<1.27; sys_platform == 'darwin' or (platform_machine != 'x86_64' and platform_machine != 'AMD64')",
-    "onnxruntime-gpu<1.27; sys_platform != 'darwin' and (platform_machine == 'x86_64' or platform_machine == 'AMD64')",
+    # ONNX Runtime (onnxruntime>=1.24 for EP device API; onnxruntime-gpu 1.27+ needs CUDA 13; torch uses CUDA 12)
+    "onnxruntime>=1.24,<1.27; sys_platform == 'darwin' or (platform_machine != 'x86_64' and platform_machine != 'AMD64')",
+    "onnxruntime-gpu>=1.24,<1.27; sys_platform != 'darwin' and (platform_machine == 'x86_64' or platform_machine == 'AMD64')",
     "onnxruntime-ep-openvino; sys_platform == 'win32' and platform_machine == 'AMD64'",
     "onnxruntime-qnn>=2; sys_platform == 'win32' and platform_machine == 'ARM64'",
     # Azure
@@ -132,7 +131,7 @@ root = ["video"]
 extra-paths = ["packages/msrtc_rans/python/src"]
 
 [tool.ty.analysis]
-replace-imports-with-any = ["onnxruntime", "onnxruntime.**", "openvino", "openvino.**"]
+replace-imports-with-any = ["onnxruntime", "onnxruntime.**"]
 allowed-unresolved-imports = ["cv2.**", "facer.**", "lpips.**", "skimage.**", "torchvision.**"]
 
 [tool.ty.rules]
@@ -164,7 +163,3 @@ allowed-unresolved-imports = [
 [[tool.ty.overrides]]
 include = ["video/conversion/_exporter/_coreml_utils.py", "video/notebooks/coreml_act_precision.ipynb"]
 rules = { missing-attribute = "ignore" }
-
-[[tool.ty.overrides]]
-include = ["video/conversion/_split_model/**"]
-rules = { mismatched-type-name = "ignore" }
