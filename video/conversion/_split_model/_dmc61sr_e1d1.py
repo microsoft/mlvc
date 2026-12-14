@@ -123,7 +123,7 @@ class ReferenceManager(BaseReferenceManager):
         self._buffer[frame_idx] = ReferenceData(ref_feature=model_outputs.feature.copy())
 
     def load(self, ref_frame_idx: int | None, feature_reset: bool = False) -> ReferenceData:
-        return super().load(ref_frame_idx, feature_reset=feature_reset)  # ty: ignore[invalid-return-type]
+        return super().load(ref_frame_idx, feature_reset=feature_reset)  # ty: ignore[invalid-explicit-return]
 
 
 class SplitModel(BaseSplitModel):

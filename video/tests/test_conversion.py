@@ -59,10 +59,10 @@ elif sys.platform == "win32" and platform.machine() == "AMD64":
     # Intel
     _TEST_DATA.extend(
         [
-            ("openvino", "dmc61s_lrelu", 42, 42.7326, 0.004983),
-            ("openvino", "dmc61s_lrelu", 63, 45.3849, 0.016597),
-            ("openvino", "dmc61sbr_lrelu", 42, 43.0871, 0.004826),
-            ("openvino", "dmc61sbr_lrelu", 63, 45.5938, 0.016667),
+            ("onnx", "dmc61s_lrelu", 42, 42.7116, 0.004514),
+            ("onnx", "dmc61s_lrelu", 63, 45.3504, 0.016493),
+            ("onnx", "dmc61sbr_lrelu", 42, 43.0849, 0.004844),
+            ("onnx", "dmc61sbr_lrelu", 63, 45.5891, 0.016719),
         ]
     )
 elif sys.platform == "win32" and platform.machine() == "ARM64":

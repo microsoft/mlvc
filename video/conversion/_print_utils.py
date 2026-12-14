@@ -9,12 +9,16 @@ from tabulate import tabulate
 
 from src.metrics.bjontegaard_metric import calculate_bd_rate
 
+from ._runtime import resolve_coreml_compute_unit, resolve_onnx_runtime, resolve_torch_device
 from .const import DEFAULT_JOB_OUTPUTS_DIR
 from .types import (
     AggregatedMetric,
     BenchmarkResults,
+    ComputeUnit,
     FrameLoopParams,
     FrameLoopSummary,
+    ModelType,
+    OnnxExecutionProvider,
     ProfileResults,
     RuntimeParams,
     ValidateConversionResults,
@@ -23,13 +27,36 @@ from .types import (
 from .utils import download_job_outputs, parse_metrics, transform_validation_test_results
 
 
-def print_runtime_params(params: RuntimeParams) -> None:
-    runtime_params_table = [
-        ["CoreML Compute Units", params.coreml_compute_units.value],
-        ["CoreML Fast Prediction", params.coreml_fast_prediction],
-        ["ONNX Execution Provider", params.onnx_execution_provider.value],
-        ["Torch Device", params.torch_device.value],
-    ]
+def print_runtime_params(params: RuntimeParams, *, model_type: ModelType | None = None) -> None:
+    compute_unit_str = params.compute_unit.value
+    onnx_ep_str = params.onnx_execution_provider.value
+    if model_type == ModelType.COREML and params.compute_unit == ComputeUnit.AUTO:
+        compute_unit_str = f"auto ({resolve_coreml_compute_unit(params.compute_unit).value})"
+    elif model_type == ModelType.TORCH and params.compute_unit == ComputeUnit.AUTO:
+        compute_unit_str = f"auto ({resolve_torch_device(params.compute_unit).type})"
+    elif model_type in (None, ModelType.ONNX) and (
+        params.onnx_execution_provider == OnnxExecutionProvider.AUTO
+        or (model_type == ModelType.ONNX and params.compute_unit == ComputeUnit.AUTO)
+    ):
+        try:
+            resolved_ep, resolved_cu = resolve_onnx_runtime(
+                params.onnx_execution_provider,
+                params.compute_unit,
+            )
+            if params.onnx_execution_provider == OnnxExecutionProvider.AUTO:
+                onnx_ep_str = f"auto ({resolved_ep.value})"
+            if model_type == ModelType.ONNX and params.compute_unit == ComputeUnit.AUTO:
+                compute_unit_str = f"auto ({resolved_cu.value})"
+        except (RuntimeError, OSError):
+            pass
+
+    runtime_params_table: list[list[object]] = [["Compute Unit", compute_unit_str]]
+    if model_type in (None, ModelType.COREML):
+        runtime_params_table.append(["CoreML Fast Prediction", params.coreml_fast_prediction])
+    if model_type in (None, ModelType.ONNX):
+        runtime_params_table.append(["ONNX Execution Provider", onnx_ep_str])
+        if params.onnx_provider_options:
+            runtime_params_table.append(["ONNX Provider Options", params.onnx_provider_options])
     print()
     print("Runtime parameters:")
     print(tabulate(runtime_params_table, headers=["Common", "Value"], tablefmt="pretty"))
@@ -211,7 +238,7 @@ def print_profile_results(results: ProfileResults) -> None:
                 npu_table_data.append(
                     (
                         model_part_id.value,
-                        op.operator_name,
+                        op.operator_type,
                         op.output_name,
                         f"{op.cost or float('nan'):.2f}",
                         op.preferred_compute_device,

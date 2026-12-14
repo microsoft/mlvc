@@ -3,7 +3,6 @@
 
 import dataclasses
 import json
-import platform
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -90,7 +89,6 @@ class BitEstimatorPmf(BasePmf):
 class ModelType(str, Enum):
     COREML = "coreml"
     ONNX = "onnx"
-    OPENVINO = "openvino"
     TORCH = "torch"
 
 
@@ -127,55 +125,31 @@ class ModelPrecision(str, Enum):
             raise ValueError(f"Precision {precision} not supported")
 
 
-class TorchDevice(str, Enum):
-    CPU = "cpu"
-    CUDA = "cuda"
-
-
-class CoremlComputeUnits(str, Enum):
-    CPU = "cpu"
-    GPU = "gpu"
-    NPU = "npu"
-    ALL = "all"
-
-
-class OnnxExecutionProvider(str, Enum):
-    CPU = "cpu"
-    CUDA = "cuda"
-    DIRECTML = "directml"
-    OPENVINO = "openvino"
-    QNN = "qnn"
-    COREML = "coreml"
-
-
-class OpenvinoDevice(str, Enum):
+class ComputeUnit(str, Enum):
     AUTO = "auto"
     CPU = "cpu"
     GPU = "gpu"
     NPU = "npu"
 
 
+class OnnxExecutionProvider(str, Enum):
+    AUTO = "auto"
+    CPU = "cpu"
+    CUDA = "cuda"
+    OPENVINO = "openvino"
+    QNN = "qnn"
+
+
 @dataclass(frozen=True)
 class RuntimeParams(DataClassJsonMixin):
-    # Torch
-    torch_device: TorchDevice = TorchDevice.CPU
+    compute_unit: ComputeUnit = ComputeUnit.AUTO
 
     # CoreML
-    coreml_compute_units: CoremlComputeUnits = CoremlComputeUnits.NPU
     coreml_fast_prediction: bool = True
 
     # ONNX
-    onnx_execution_provider: OnnxExecutionProvider = (
-        OnnxExecutionProvider.QNN
-        if platform.system() == "Windows" and platform.machine() == "ARM64"
-        else OnnxExecutionProvider.CPU
-    )
+    onnx_execution_provider: OnnxExecutionProvider = OnnxExecutionProvider.AUTO
     onnx_provider_options: dict[str, str] = dataclasses.field(default_factory=dict)
-
-    # OpenVINO
-    openvino_device: OpenvinoDevice = OpenvinoDevice.NPU
-    openvino_enable_profiling: bool = False
-    openvino_use_onnx: bool = False
 
 
 # -------------------------------------------------------------------------------------
@@ -230,15 +204,6 @@ class ModelOpProfile:
     operator_type: str
     cost: float
     preferred_compute_device: str
-
-    # OpenVINO
-    operator_name: str | None = None
-    status: str | None = None
-    exec_type: str | None = None
-    real_time: float | None = None
-    cpu_time: float | None = None
-
-    # CoreML
     output_name: str | None = None
     supported_compute_devices: list[str] | None = None
 
@@ -348,7 +313,6 @@ class FrameLoopFrameResult:
     rate_control_info: RateControlInfo | None
     metrics: FrameMetrics
     timers: dict[str, float]
-    op_profiles: dict[ModelPartId, list[ModelOpProfile]]
 
     @property
     def all_model_data(self) -> dict[ModelPartId, ModelData]:

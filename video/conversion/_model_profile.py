@@ -3,12 +3,13 @@
 
 import dataclasses
 
-from .types import CoremlComputeUnits, ModelOpProfile, ModelOpStats, ModelProfile
+from ._runtime import to_coreml_compute_units
+from .types import ComputeUnit, ModelOpProfile, ModelOpStats, ModelProfile
 
 
 def profile_coreml_model(
     model,
-    coreml_compute_units: CoremlComputeUnits = CoremlComputeUnits.ALL,
+    compute_unit: ComputeUnit = ComputeUnit.AUTO,
 ) -> ModelProfile:
     import coremltools as ct
 
@@ -22,12 +23,7 @@ def profile_coreml_model(
         return type(device).__name__
 
     function_name = model.function_name or "main"
-    compute_units = {
-        CoremlComputeUnits.CPU: ct.ComputeUnit.CPU_ONLY,
-        CoremlComputeUnits.GPU: ct.ComputeUnit.CPU_AND_GPU,
-        CoremlComputeUnits.NPU: ct.ComputeUnit.CPU_AND_NE,
-        CoremlComputeUnits.ALL: ct.ComputeUnit.ALL,
-    }[coreml_compute_units]
+    compute_units = to_coreml_compute_units(compute_unit)
 
     compute_plan = ct.models.compute_plan.MLComputePlan.load_from_path(
         model.get_compiled_model_path(), compute_units=compute_units
