@@ -51,10 +51,18 @@ dev = [
     { include-group = "ci" },
     "jupyterlab",
 ]
+rans = ["msrtc-rans"]
+training-launcher = [
+    "azure-ai-ml",
+    "azure-identity",
+    "azure-core",
+    "pyyaml",
+]
 
 [tool.uv]
 required-version = ">=0.13.7"
 package = false
+default-groups = ["dev", "rans"]
 environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
     "sys_platform == 'win32' and platform_machine == 'AMD64'",
@@ -63,6 +71,7 @@ environments = [
 ]
 
 [tool.uv.sources]
+msrtc-rans = { path = "packages/msrtc_rans" }
 torch = [
     { index = "pytorch-cu128", marker = "sys_platform == 'win32' and platform_machine == 'AMD64'" },
     { index = "pytorch-cpu", marker = "sys_platform == 'win32' and platform_machine != 'AMD64'" },

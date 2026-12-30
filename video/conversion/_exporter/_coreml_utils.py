@@ -990,3 +990,95 @@ class split_gated_conv(AbstractGraphPass):
         block_changed = True
         while block_changed:
             block_changed = help_apply(block)
+
+
+@register_pass(namespace="mlvc", override=True)
+class merge_const_gathers(AbstractGraphPass):
+    """Merge gathers of constant tables sharing an index into one gather of their concatenation, then split.
+
+    With int8 quantization, Neural Engine compilation fails when more than one gathered tensor (such as per-QP
+    quantization steps) feeds the graph, causing int8 ops to fall back to the CPU.
+    """
+
+    def apply(self, prog):
+        for f in prog.functions.values():
+            self._apply_in_block(f)
+
+    @staticmethod
+    def _is_const(var, value) -> bool:
+        return var is not None and var.val is not None and bool(np.all(var.val == value))
+
+    @staticmethod
+    def _cast_preserves_index(src_dtype, dst_dtype) -> bool:
+        if not (mil_types.is_int(src_dtype) and mil_types.is_int(dst_dtype)):
+            return False
+        src_info = np.iinfo(mil_types.nptype_from_builtin(src_dtype))
+        dst_info = np.iinfo(mil_types.nptype_from_builtin(dst_dtype))
+        return src_info.min >= dst_info.min and src_info.max <= dst_info.max
+
+    @classmethod
+    def _index_root(cls, var, num_rows: int):
+        while var.op is not None:
+            op = var.op
+            if op.op_type == "cast" and cls._cast_preserves_index(op.x.dtype, var.dtype):
+                var = op.x
+                continue
+            if op.op_type == "select":
+                # negative index wrap-around: select(i >= 0, i, i + num_rows)
+                cond, a, b = op.cond.op, op.a, op.b
+                if (
+                    cond is not None
+                    and cond.op_type == "greater_equal"
+                    and cond.x is a
+                    and cls._is_const(cond.y, 0)
+                    and b.op is not None
+                    and b.op.op_type == "add"
+                    and b.op.x is a
+                    and cls._is_const(b.op.y, num_rows)
+                ):
+                    var = a
+                    continue
+            break
+        return var
+
+    @block_context_manager
+    def _apply_in_block(self, block):
+        groups: dict[tuple, list] = {}
+        for op in block.operations:
+            if op.op_type != "gather" or op.x.val is None or not self._is_const(op.axis, 0):
+                continue
+            if op.batch_dims is not None and not self._is_const(op.batch_dims, 0):
+                continue
+            table = op.x.val
+            if table.ndim < 2:
+                continue
+            key = (id(self._index_root(op.indices, table.shape[0])), table.shape[0], table.shape[2:], table.dtype)
+            groups.setdefault(key, []).append(op)
+
+        for ops in groups.values():
+            if len(ops) < 2:
+                continue
+            first = ops[0]
+            sizes = [op.x.val.shape[1] for op in ops]
+            kwargs = {}
+            if getattr(first, "validate_indices", None) is not None:
+                kwargs["validate_indices"] = first.validate_indices.val
+            merged = mb.gather(
+                x=np.concatenate([op.x.val for op in ops], axis=1),
+                indices=first.indices,
+                axis=0,
+                name=f"{first.name}_merged",
+                before_op=first,
+                **kwargs,
+            )
+            parts = mb.split(
+                x=merged,
+                split_sizes=np.array(sizes, dtype=np.int32),
+                axis=first.indices.rank,
+                name=f"{first.name}_merged_split",
+                before_op=first,
+            )
+            for op, part in zip(ops, parts):
+                if not block.try_replace_uses_of_var_after_op(anchor_op=part.op, old_var=op.outputs[0], new_var=part):
+                    raise ValueError(f"merge_const_gathers: failed to replace {op.name}")
+            block.remove_ops(ops)

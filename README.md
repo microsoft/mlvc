@@ -28,15 +28,14 @@ For deployment, see [libmlvc](https://github.com/microsoft/libmlvc), our open-so
 git clone https://github.com/microsoft/mlvc.git
 cd mlvc
 ```
-4. Install dependencies
+4. Install dependencies, including the native entropy coder (requires a C++ compiler):
 ```bash
 uv sync
 ```
-5. To produce actual bitstreams, you need to install the entropy coder (requires C++ compiler)
-```bash
-uv pip install packages/msrtc_rans
-```
-6. Install pre-commit hooks (for development)
+   Without a compiler, use `uv sync --no-group rans`. This skips support for actual
+   bitstream encoding and decoding. Also pass `--no-group rans` to subsequent `uv run` commands
+   when using this environment.
+5. Install pre-commit hooks (for development)
 ```bash
 uv run pre-commit install
 ```

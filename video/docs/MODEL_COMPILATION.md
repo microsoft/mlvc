@@ -18,12 +18,14 @@ The supported cases are:
 | `inductor` with `compile_mode` and `compile_options` omitted | Uses `reduce-overhead` mode (CUDA graphs) |
 | `compile_mode: <mode>` | Passes the mode to `torch.compile`, for example `max-autotune`. `null` passes no mode. |
 | `compile_options: { ... }` | Passes backend options to `torch.compile`, for example `{"triton.cudagraphs": false}`. |
+| `compile_fast_cudagraph_recording` omitted or `true` | With CUDA graphs, looks up earlier recorded outputs through a storage-pointer index instead of torch's scan, which speeds up re-recording after a clip length change. This is the default. If the installed torch lacks the required internals, torch's lookup is used. `false` keeps torch's lookup. |
 
 `torch.compile` does not accept `mode` and `options` together, so setting both `compile_mode` and
 `compile_options` raises an error. When `compile_options` is set, the default mode is not applied; if
 your config sets `compile_mode` elsewhere, set `compile_mode: null` next to `compile_options`.
 Changing `compile_backend`, `compile_mode`, `compile_options`, `compile_model` or `cascade` in a
 training schedule resets the `torch.compile` caches, frees the CUDA cache and recompiles the model.
+`compile_fast_cudagraph_recording` cannot change in a training schedule.
 With CUDA graphs, the caches are also reset before DeQA testing (see
 [Benchmark Testing During Training](#benchmark-testing-during-training)).
 

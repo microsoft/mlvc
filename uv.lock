@@ -1620,6 +1620,7 @@ wheels = [
 name = "mlvc"
 version = "0.1.0"
 source = { virtual = "." }
+default-groups = ["dev", "rans"]
 dependencies = [
     { name = "azure-ai-ml" },
     { name = "azure-identity" },
@@ -1670,6 +1671,15 @@ dev = [
     { name = "python-dotenv" },
     { name = "ruff" },
     { name = "ty" },
+]
+rans = [
+    { name = "msrtc-rans" },
+]
+training-launcher = [
+    { name = "azure-ai-ml" },
+    { name = "azure-core" },
+    { name = "azure-identity" },
+    { name = "pyyaml" },
 ]
 
 [package.metadata]
@@ -1724,6 +1734,13 @@ dev = [
     { name = "ruff" },
     { name = "ty" },
 ]
+rans = [{ name = "msrtc-rans", directory = "packages/msrtc_rans" }]
+training-launcher = [
+    { name = "azure-ai-ml" },
+    { name = "azure-core" },
+    { name = "azure-identity" },
+    { name = "pyyaml" },
+]
 
 [[package]]
 name = "mpmath"
@@ -1776,6 +1793,16 @@ sdist = { url = "https://files.pythonhosted.org/packages/68/77/8397c8fb8fc257d8e
 wheels = [
     { url = "https://files.pythonhosted.org/packages/15/cf/f2966a2638144491f8696c27320d5219f48a072715075d168b31d3237720/msrest-0.7.1-py3-none-any.whl", hash = "sha256:21120a810e1233e5e6cc7fe40b474eeb4ec6f757a15d7cf86702c369f9567c32", size = 85384, upload-time = "2022-06-13T22:41:22.42Z" },
 ]
+
+[[package]]
+name = "msrtc-rans"
+source = { directory = "packages/msrtc_rans" }
+dependencies = [
+    { name = "numpy" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "numpy", specifier = ">=1.22" }]
 
 [[package]]
 name = "mypy-extensions"

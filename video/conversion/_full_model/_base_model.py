@@ -136,8 +136,19 @@ class BaseFullModel(torch.nn.Module):
                     _fold_alpha_into_last_conv(m.alpha2, m.ffn)
                     m.register_parameter("alpha2", None)
 
+    @torch.no_grad()
+    def _export_fake_quant(self):
+        if not self._model_params.extra_params.get("w8a8_quant"):
+            return
+        from ._fake_quant_export import export_fake_quant
+
+        count = export_fake_quant(self)
+        print(f"Exported {count} W8A8 activation quantizers as quantize/dequantize ops")
+
     def optimize_structure(self):
         """Perform in-place structural optimizations on the model (e.g. layer fusion)."""
+        # before the alpha fusion: the export folds the alphas of quantized branches into their int8 weights
+        self._export_fake_quant()
         self._fuse_depthconvblock_alphas()
         return self
 

@@ -397,6 +397,17 @@ class RDTester:
             expected = populations[self.base_method_name]
             if not expected or any(population != expected for population in populations.values()):
                 raise ValueError("SimpleVQA requires matching datasets and clips")
+            samplings = {}
+            for method, datasets in json_dict.items():
+                for sequences in datasets.values():
+                    for points in sequences.values():
+                        for point in points.values():
+                            # results without the field were scored at 1 fps
+                            value = point.get("simple_vqa_frames_per_second", 1)
+                            samplings.setdefault(method, set()).add("every frame" if value is None else str(value))
+            if len(set().union(*samplings.values())) > 1:
+                described = ", ".join(f"{method}: {' + '.join(sorted(values))}" for method, values in samplings.items())
+                raise ValueError(f"SimpleVQA scores use different simple_vqa_frames_per_second: {described}")
             for method, datasets in json_dict.items():
                 for dataset, sequences in datasets.items():
                     ladders = [set(points) for points in sequences.values()]

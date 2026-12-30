@@ -10,11 +10,19 @@ from typing import Any
 
 import numpy as np
 import torch
-from PIL import Image
 from torchvision import transforms
 
 from .model import resnet50
+from .pil_resize import PILBilinearResize
 from .slowfast import slowfast_r50
+
+# ResNet-50 frames per call when scoring several frames per second; 16 peak at 0.6 GiB, a 30-frame second at 1.2 GiB
+SPATIAL_BATCH_SIZE = 16
+
+
+def _to_unit_float(image: torch.Tensor) -> torch.Tensor:
+    # ToTensor's x / 255; on CUDA, x / 255.0 multiplies by the reciprocal and differs in the last bit for 126 values
+    return image.to(torch.float32) / torch.tensor(255.0, device=image.device)
 
 
 def simple_vqa_sample_count(total_frames: int, frame_rate: float) -> int:
@@ -71,18 +79,19 @@ class SimpleVQA:
         self.model.load_state_dict({key.removeprefix("module."): value for key, value in state.items()})
         self.model.eval()
         self.motion_model = _SlowFastFeatureExtractor(slowfast_path, device)
+        # upstream's PIL transforms for uint8 tensors on the frames' device, with bit-identical outputs
         self.spatial_transform = transforms.Compose(
             [
-                transforms.Resize(520),
+                PILBilinearResize(520),
                 transforms.CenterCrop(448),
-                transforms.ToTensor(),
+                _to_unit_float,
                 transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
             ]
         )
         self.motion_transform = transforms.Compose(
             [
-                transforms.Resize([224, 224]),
-                transforms.ToTensor(),
+                PILBilinearResize([224, 224]),
+                _to_unit_float,
                 transforms.Normalize(mean=[0.45] * 3, std=[0.225] * 3),
             ]
         )
@@ -102,45 +111,83 @@ class SimpleVQA:
             slow, fast = self.motion_model(pack_slowfast_pathways(tensor, self.device))
         return torch.cat([slow.flatten(), fast.flatten()])
 
-    def start_video(self, *, total_frames: int, frame_rate: float):
-        return SimpleVQAStream(self, total_frames=total_frames, frame_rate=frame_rate)
+    def start_video(self, *, total_frames: int, frame_rate: float, frames_per_second: int | None = None):
+        return SimpleVQAStream(
+            self, total_frames=total_frames, frame_rate=frame_rate, frames_per_second=frames_per_second
+        )
 
 
 class SimpleVQAStream:
-    def __init__(self, metric: SimpleVQA, *, total_frames: int, frame_rate: float):
+    """Streams a video into SimpleVQA. Each whole second (round(frame_rate) frames) gets one SlowFast motion feature
+    from the 32 frames starting at its first frame; frames_per_second of its frames (None: all), evenly spaced from the
+    first, are regressed with it, and the score is the mean. frames_per_second=1 is upstream's protocol and is scored
+    in one batch at the end like upstream, which keeps its scores bit-identical; otherwise each second is scored in
+    batches of SPATIAL_BATCH_SIZE as soon as it is complete."""
+
+    def __init__(
+        self, metric: SimpleVQA, *, total_frames: int, frame_rate: float, frames_per_second: int | None = None
+    ):
+        if frames_per_second is not None and (
+            isinstance(frames_per_second, bool) or not isinstance(frames_per_second, int) or frames_per_second < 1
+        ):
+            raise ValueError(f"SimpleVQA frames_per_second must be a positive integer or None, got {frames_per_second}")
         self.metric = metric
         self.total_frames = total_frames
-        self.spatial_count = simple_vqa_sample_count(total_frames, frame_rate)
-        self.rounded_frame_rate = round(frame_rate)
+        self.seconds = simple_vqa_sample_count(total_frames, frame_rate)
+        self.rounded_frame_rate = rate = round(frame_rate)
+        count = rate if frames_per_second is None else min(frames_per_second, rate)
+        self.sample_offsets = frozenset(index * rate // count for index in range(count))
+        self.score_at_end = frames_per_second == 1
         self.frame_index = 0
-        self.spatial_frames = []
-        self.completed_motion = {}
-        self.active_motion = {}
+        self.spatial_frames: dict[int, list[torch.Tensor]] = {}
+        self.completed_motion: dict[int, torch.Tensor] = {}
+        self.active_motion: dict[int, list[torch.Tensor]] = {}
+        self.scores: list[torch.Tensor] = []
         self.frame_shape = None
         self.closed = False
 
-    def add_frame(self, rgb):
+    def add_frame(self, rgb: torch.Tensor | np.ndarray):
+        """rgb is a CHW uint8 RGB tensor, transformed on its device, or an HWC uint8 RGB array."""
         if self.closed or self.frame_index >= self.total_frames:
             raise ValueError("SimpleVQA stream has already received its complete video")
-        if not isinstance(rgb, np.ndarray) or rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3:
-            raise ValueError("SimpleVQA frames must be HWC uint8 RGB arrays")
+        if isinstance(rgb, np.ndarray) and rgb.dtype == np.uint8 and rgb.ndim == 3 and rgb.shape[2] == 3:
+            # from_numpy rejects negative strides (bgr[..., ::-1])
+            rgb = torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1)
+        elif not (isinstance(rgb, torch.Tensor) and rgb.dtype == torch.uint8 and rgb.ndim == 3 and rgb.shape[0] == 3):
+            raise ValueError("SimpleVQA frames must be CHW uint8 RGB tensors or HWC uint8 RGB arrays")
         if self.frame_shape is not None and rgb.shape != self.frame_shape:
             raise ValueError("SimpleVQA frame dimensions changed within a video")
         self.frame_shape = rgb.shape
-        if self.frame_index % self.rounded_frame_rate == 0:
-            second = self.frame_index // self.rounded_frame_rate
-            if second < self.spatial_count:
-                self.spatial_frames.append(self.metric.spatial_transform(Image.fromarray(rgb)))
+        second, offset = divmod(self.frame_index, self.rounded_frame_rate)
+        if second < self.seconds:
+            if offset in self.sample_offsets:
+                self.spatial_frames.setdefault(second, []).append(self.metric.spatial_transform(rgb))
+            if offset == 0:
                 self.active_motion[second] = []
-        motion_frame = None
-        for second, clip in tuple(self.active_motion.items()):
-            if motion_frame is None:
-                motion_frame = self.metric.motion_transform(Image.fromarray(rgb))
-            clip.append(motion_frame)
-            if len(clip) == 32:
-                self.completed_motion[second] = self.metric._extract_motion_feature(clip)
-                del self.active_motion[second]
+        if self.active_motion:
+            motion_frame = self.metric.motion_transform(rgb)
+            for clip_second, clip in tuple(self.active_motion.items()):
+                clip.append(motion_frame)
+                if len(clip) == 32:
+                    self.completed_motion[clip_second] = self.metric._extract_motion_feature(clip)
+                    del self.active_motion[clip_second]
         self.frame_index += 1
+        if not self.score_at_end:
+            self._score_complete_seconds()
+
+    def _score_complete_seconds(self):
+        for second in sorted(self.spatial_frames):
+            frames_complete = self.frame_index >= (second + 1) * self.rounded_frame_rate
+            if second not in self.completed_motion or not frames_complete:
+                continue
+            frames = self.spatial_frames.pop(second)
+            motion = self.completed_motion.pop(second).unsqueeze(0).unsqueeze(1)
+            with torch.inference_mode():
+                for start in range(0, len(frames), SPATIAL_BATCH_SIZE):
+                    batch = frames[start : start + SPATIAL_BATCH_SIZE]
+                    spatial = torch.stack(batch).unsqueeze(1).to(self.metric.device)
+                    batch_motion = motion.expand(len(batch), -1, -1).contiguous()
+                    self.scores.append(self.metric.model(spatial, batch_motion).flatten())
 
     def finish(self) -> float:
         if self.closed:
@@ -152,10 +199,16 @@ class SimpleVQAStream:
             for second, clip in self.active_motion.items():
                 clip += [clip[-1]] * (32 - len(clip))
                 self.completed_motion[second] = self.metric._extract_motion_feature(clip)
+            self.active_motion.clear()
             with torch.inference_mode():
-                spatial = torch.stack(self.spatial_frames).unsqueeze(0).to(self.metric.device)
-                motion = torch.stack([self.completed_motion[index] for index in range(self.spatial_count)]).unsqueeze(0)
-                score = float(self.metric.model(spatial, motion).item())
+                if self.score_at_end:
+                    frames = [frame for second in range(self.seconds) for frame in self.spatial_frames[second]]
+                    spatial = torch.stack(frames).unsqueeze(0).to(self.metric.device)
+                    motion = torch.stack([self.completed_motion[second] for second in range(self.seconds)]).unsqueeze(0)
+                    score = float(self.metric.model(spatial, motion).item())
+                else:
+                    self._score_complete_seconds()
+                    score = float(torch.cat(self.scores).mean())
             if not math.isfinite(score):
                 raise ValueError(f"SimpleVQA returned a nonfinite score: {score}")
             return score
@@ -163,3 +216,4 @@ class SimpleVQAStream:
             self.spatial_frames.clear()
             self.active_motion.clear()
             self.completed_motion.clear()
+            self.scores.clear()

@@ -18,7 +18,13 @@ from ..types import (
 )
 from ..utils import to_torch_namedtuple
 from ._base_exporter import BaseExporter
-from ._onnx_utils import DEFAULT_ONNX_PASSES, OnnxOptimizer, align_uint8_input_casts_to_fp16, convert_io_to_nhwc
+from ._onnx_utils import (
+    DEFAULT_ONNX_PASSES,
+    OnnxOptimizer,
+    align_uint8_input_casts_to_fp16,
+    convert_io_to_nhwc,
+    convert_to_fp16_preserving_qdq,
+)
 
 
 class OnnxExporter(BaseExporter):
@@ -47,6 +53,8 @@ class OnnxExporter(BaseExporter):
                     *(["use_space_to_depth"] if is_nv12 else []),
                     "depth_to_space_crd_to_dcr",
                     *(["nv12_output_qdq"] if is_nv12 and self._precision == ModelPrecision.FP16 else []),
+                    # Fold float conv weights to int8 constants; OpenVINO EP does not fold them at load time.
+                    "qdq_fold_conv_weights",
                 ]
             elif target_device == TargetDevice.QUALCOMM:
                 self._optimization_passes = [
@@ -62,6 +70,9 @@ class OnnxExporter(BaseExporter):
                     "split_gated_conv:2",
                     "qc_workaround_squeeze_gather_4d",
                     "qc_workaround_clip_min_only",
+                    "qdq_fold_conv_weights",
+                    "qdq_relu_clip_to_quantize_range",
+                    "qdq_uint8_activations",
                 ]
             else:
                 self._optimization_passes = DEFAULT_ONNX_PASSES
@@ -95,30 +106,23 @@ class OnnxExporter(BaseExporter):
         # Fuse linear Conv -> Concat -> Conv before FP16 cast to avoid compounding weight quantization
         pre_fp16_passes = [p for p in self._optimization_passes if p == "fuse_conv_concat_conv"]
         post_passes = [p for p in self._optimization_passes if p != "fuse_conv_concat_conv"]
+        uses_nhwc = TensorLayout.NHWC in (self._image_layout, self._feature_layout)
+        needs_load = bool(pre_fp16_passes or self._precision == ModelPrecision.FP16 or post_passes or uses_nhwc)
+        onnx_model = onnx.load(model_output_path) if needs_load else None
+
         if pre_fp16_passes:
-            onnx_model = OnnxOptimizer(onnx.load(model_output_path)).optimize(passes=pre_fp16_passes)
-            onnx.save(onnx_model, model_output_path)
+            assert onnx_model is not None
+            onnx_model = OnnxOptimizer(onnx_model).optimize(passes=pre_fp16_passes)
 
-        # Precision conversion
+        # Convert float layers to FP16; keep QDQ subgraphs in FP32 so scales stay exact and NPUs fuse int8 convs.
         if self._precision == ModelPrecision.FP16:
-            import warnings
-
-            from onnxconverter_common import float16
-
-            warnings.filterwarnings(
-                "ignore",
-                category=UserWarning,
-                module="onnxconverter_common.float16",
-            )
-
-            model_fp16 = float16.convert_float_to_float16(onnx.load(model_output_path))
-            align_uint8_input_casts_to_fp16(model_fp16)
-            onnx.save(model_fp16, model_output_path)
+            assert onnx_model is not None
+            onnx_model = convert_to_fp16_preserving_qdq(onnx_model)
+            align_uint8_input_casts_to_fp16(onnx_model)
 
         # Graph post-processing
-        uses_nhwc = TensorLayout.NHWC in (self._image_layout, self._feature_layout)
         if post_passes or uses_nhwc:
-            onnx_model = onnx.load(model_output_path)
+            assert onnx_model is not None
             if post_passes:
                 print(f"Optimizing ONNX model with passes: {post_passes}")
                 onnx_model = OnnxOptimizer(onnx_model).optimize(passes=post_passes)
@@ -132,6 +136,8 @@ class OnnxExporter(BaseExporter):
                         field.name for field in metadata.output_fields if field.layout == TensorLayout.NHWC
                     ),
                 )
+
+        if onnx_model is not None:
             onnx.save(onnx_model, model_output_path)
 
         print(f"Saved ONNX model to {model_output_path}")

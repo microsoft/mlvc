@@ -62,6 +62,12 @@ class OnnxOptimizer:
                 self._qc_workaround_nv12_qdq()
             elif pass_name == "nv12_output_qdq":
                 self._qc_workaround_nv12_qdq(quantize_input=False, quantize_output=True)
+            elif pass_name == "qdq_fold_conv_weights":
+                self._qdq_fold_conv_weights()
+            elif pass_name == "qdq_uint8_activations":
+                self._qdq_uint8_activations()
+            elif pass_name == "qdq_relu_clip_to_quantize_range":
+                self._qdq_relu_clip_to_quantize_range()
             else:
                 raise ValueError(f"Unknown pass: {pass_name}")
         return self._model
@@ -242,8 +248,9 @@ class OnnxOptimizer:
         self._graph.value_info.extend(kept)
 
     def _qc_workaround_nv12_qdq(self, *, quantize_input: bool = True, quantize_output: bool = True):
-        # Replace NV12 uint8<->fp16 boundary ops with centered QDQ ops (zp=128) for NPU accuracy and speed:
-        # - Encoder uint8 input: Cast -> Sub(128) -> Mul(1/255) => DequantizeLinear(fp32 1/255, u8 128) -> Cast(fp16)
+        # Replace NV12 uint8<->float boundary ops with centered QDQ ops (zp=128) for NPU accuracy and speed:
+        # - Encoder uint8 input: Cast -> Sub(128) -> Mul(1/255) => DequantizeLinear(fp32 1/255, u8 128) -> Cast, to the
+        #   type of the replaced Cast (FP16, or FP32 in a W8A8 model)
         # - Decoder uint8 output: Mul(255) -> Add(128) -> Round -> Clip(0, 255) -> Cast(u8)
         #   => Cast(fp32) -> QuantizeLinear(fp32 1/255, u8 128)
         self._build_lookup_tables()
@@ -300,6 +307,7 @@ class OnnxOptimizer:
 
             dq_scale, dq_zp = f"{value.name}_nv12_dq_scale", f"{value.name}_nv12_dq_zp"
             f32_out = f"{value.name}_nv12_f32"
+            float_type = onnx.helper.get_attribute_value(next(a for a in cast_node.attribute if a.name == "to"))
             graph.initializer.append(
                 onnx.numpy_helper.from_array(np.array(1.0 / nv12_scale, dtype=np.float32), dq_scale)
             )
@@ -309,9 +317,7 @@ class OnnxOptimizer:
                 stale_value_info.update(n.output)
                 graph.node.remove(n)
             graph.node.insert(idx, onnx.helper.make_node("DequantizeLinear", [value.name, dq_scale, dq_zp], [f32_out]))
-            graph.node.insert(
-                idx + 1, onnx.helper.make_node("Cast", [f32_out], [mul_node.output[0]], to=onnx.TensorProto.FLOAT16)
-            )
+            graph.node.insert(idx + 1, onnx.helper.make_node("Cast", [f32_out], [mul_node.output[0]], to=float_type))
             changed = True
 
         for value in graph.output if quantize_output else ():
@@ -479,6 +485,187 @@ class OnnxOptimizer:
             if not model_changed:
                 break
 
+    def _qdq_fold_conv_weights(self):
+        # Fold QDQ conv weights to int8 and biases to int32 (scale = input_scale * weight_scale) so ORT/QNN form
+        # quantized Conv node units without needing runtime constant folding.
+        graph = self._graph
+        producers = {output: node for node in graph.node for output in node.output}
+        constant = self._try_get_constant
+
+        def axis_of(node):
+            try:
+                return self._get_attr(node, "axis").i
+            except ValueError:
+                return 1
+
+        def add_initializer(name, array):
+            graph.initializer.append(onnx.numpy_helper.from_array(array, name))
+            return name
+
+        count = 0
+        for conv in [node for node in graph.node if node.op_type == "Conv"]:
+            input_dq = producers.get(conv.input[0])
+            weight_dq = producers.get(conv.input[1])
+            if input_dq is None or input_dq.op_type != "DequantizeLinear":
+                continue
+            if weight_dq is None or weight_dq.op_type != "DequantizeLinear":
+                continue
+            weight_scale = constant(weight_dq.input[1])
+            input_scale = constant(input_dq.input[1])
+            if weight_scale is None or input_scale is None or input_scale.size != 1:
+                continue
+
+            weight_q = producers.get(weight_dq.input[0])
+            if weight_q is not None and weight_q.op_type == "QuantizeLinear":
+                weight = constant(weight_q.input[0])
+                q_scale, q_zero_point = constant(weight_q.input[1]), constant(weight_q.input[2])
+                dq_zero_point = constant(weight_dq.input[2]) if len(weight_dq.input) > 2 else None
+                if weight is None or q_scale is None or q_zero_point is None or dq_zero_point is None:
+                    continue
+                if not (np.array_equal(q_scale, weight_scale) and np.array_equal(q_zero_point, dq_zero_point)):
+                    continue
+                if axis_of(weight_q) != axis_of(weight_dq):
+                    continue
+                shape = [1] * weight.ndim
+                if weight_scale.ndim == 1:
+                    shape[axis_of(weight_q)] = -1
+                info = np.iinfo(q_zero_point.dtype)
+                quantized = np.rint(weight / weight_scale.reshape(shape)) + q_zero_point.reshape(shape).astype(np.int64)
+                quantized = np.clip(quantized, info.min, info.max).astype(q_zero_point.dtype)
+                weight_dq.input[0] = add_initializer(f"{weight_dq.input[0]}_folded", quantized)
+
+            if len(conv.input) > 2 and conv.input[2]:
+                bias = constant(conv.input[2])
+                if bias is None or not np.issubdtype(bias.dtype, np.floating):
+                    continue
+                bias_scale = (input_scale.reshape(()) * weight_scale).astype(np.float32)
+                # FP64: in FP32 the clip bound INT32_MAX rounds to 2**31, which the int32 cast wraps around
+                codes = np.rint(bias.astype(np.float64) / bias_scale.astype(np.float64))
+                int32 = np.iinfo(np.int32)
+                if np.abs(codes).max() > int32.max:
+                    raise ValueError(
+                        f"qdq_fold_conv_weights: the bias of {conv.name!r} does not fit int32 codes at scale "
+                        f"input_scale * weight_scale (largest code {np.abs(codes).max():.3g})"
+                    )
+                quantized_bias = codes.astype(np.int32)
+                prefix = f"{conv.input[2]}_{count}_int32"
+                bias_dq = onnx.helper.make_node(
+                    "DequantizeLinear",
+                    inputs=[
+                        add_initializer(prefix, quantized_bias),
+                        add_initializer(f"{prefix}_scale", bias_scale),
+                        add_initializer(f"{prefix}_zero_point", np.zeros_like(bias_scale, dtype=np.int32)),
+                    ],
+                    outputs=[f"{prefix}_dequantized"],
+                    name=f"{conv.name}_bias_DequantizeLinear",
+                )
+                if bias_scale.ndim == 1:
+                    bias_dq.attribute.append(onnx.helper.make_attribute("axis", 0))
+                graph.node.insert(list(graph.node).index(conv), bias_dq)
+                conv.input[2] = bias_dq.output[0]
+            count += 1
+
+        if count > 0:
+            print(f"qdq_fold_conv_weights: folded the weights and quantized the bias of {count} QDQ Conv node(s)")
+            self._remove_unused_nodes_and_initializers()
+
+    def _qdq_uint8_activations(self):
+        # Re-encode int8 activation QDQ pairs as uint8 (zp + 128); Qualcomm HTP rejects some int8-activation ops.
+        graph = self._graph
+        initializers = {initializer.name: initializer for initializer in graph.initializer}
+        retyped = set()
+        count = 0
+        for node in graph.node:
+            if node.op_type not in ("QuantizeLinear", "DequantizeLinear") or len(node.input) < 3:
+                continue
+            if node.input[0] in initializers:
+                continue  # weights stay int8 (symmetric per-channel)
+            zero_point = initializers.get(node.input[2])
+            if zero_point is None or zero_point.data_type != onnx.TensorProto.INT8:
+                continue
+            name = f"{node.input[2]}_uint8"
+            if name not in initializers:
+                value = onnx.numpy_helper.to_array(zero_point).astype(np.int16) + 128
+                initializers[name] = onnx.numpy_helper.from_array(value.astype(np.uint8), name)
+                graph.initializer.append(initializers[name])
+            node.input[2] = name
+            if node.op_type == "QuantizeLinear":
+                retyped.add(node.output[0])
+            count += 1
+
+        if count > 0:
+            value_info = [value for value in graph.value_info if value.name not in retyped]
+            del graph.value_info[:]
+            graph.value_info.extend(value_info)
+            print(f"qdq_uint8_activations: re-encoded {count} int8 activation QuantizeLinear/DequantizeLinear node(s)")
+            self._remove_unused_nodes_and_initializers()
+
+    def _qdq_relu_clip_to_quantize_range(self):
+        # On Qualcomm HTP, Clip on a dequantized tensor either falls back to float or miscomputes when followed by
+        # QuantizeLinear. Replace Clip(0, high) with Relu + QDQ on the input grid (top code aligned to `high`), which
+        # stays in int8 and prevents DoubleQDQPairsRemover from merging the pair.
+        graph = self._graph
+        producers = {output: node for node in graph.node for output in node.output}
+        consumers: dict[str, list] = {}
+        for node in graph.node:
+            for name in node.input:
+                consumers.setdefault(name, []).append(node)
+        graph_outputs = {output.name for output in graph.output}
+        constant = self._try_get_constant
+
+        count = upper = 0
+        for clip in [node for node in graph.node if node.op_type == "Clip"]:
+            dq = producers.get(clip.input[0])
+            users = consumers.get(clip.output[0], [])
+            if dq is None or dq.op_type != "DequantizeLinear" or len(dq.input) < 3 or clip.output[0] in graph_outputs:
+                continue
+            if not users or all(user.op_type == "QuantizeLinear" for user in users):
+                continue
+            scale, zero_point = constant(dq.input[1]), constant(dq.input[2])
+            if scale is None or zero_point is None or scale.size != 1 or zero_point.size != 1:
+                continue
+            low = constant(clip.input[1]) if len(clip.input) > 1 and clip.input[1] else None
+            high = constant(clip.input[2]) if len(clip.input) > 2 and clip.input[2] else None
+            if low is None or float(low.reshape(())) != 0.0 or (len(clip.input) > 2 and clip.input[2] and high is None):
+                continue
+            info = np.iinfo(zero_point.dtype)
+            scale_value, zero_point_value = float(scale.reshape(())), int(zero_point.reshape(()))
+            output_zero_point = dq.input[2]
+            if high is not None and (info.max - zero_point_value) * scale_value > float(high.reshape(())):
+                top_code = round(float(high.reshape(())) / scale_value)
+                if not 0 <= top_code <= info.max - info.min:
+                    continue
+                output_zero_point = f"{clip.name}_zero_point"
+                graph.initializer.append(
+                    onnx.numpy_helper.from_array(np.array(info.max - top_code, zero_point.dtype), output_zero_point)
+                )
+                upper += 1
+
+            index = list(graph.node).index(clip)
+            graph.node.remove(clip)
+            relu, quantized = f"{clip.output[0]}_relu", f"{clip.output[0]}_quantized"
+            for node in (
+                onnx.helper.make_node("Relu", [clip.input[0]], [relu], name=f"{clip.name}_relu"),
+                onnx.helper.make_node(
+                    "QuantizeLinear", [relu, dq.input[1], output_zero_point], [quantized], name=f"{clip.name}_q"
+                ),
+                onnx.helper.make_node(
+                    "DequantizeLinear",
+                    [quantized, dq.input[1], output_zero_point],
+                    [clip.output[0]],
+                    name=f"{clip.name}_dq",
+                ),
+            ):
+                graph.node.insert(index, node)
+                index += 1
+            count += 1
+
+        if count > 0:
+            print(
+                f"qdq_relu_clip_to_quantize_range: replaced {count} Clip(0, high) node(s) of dequantized tensors by Relu and "
+                f"requantization ({upper} with an upper bound inside the input range)"
+            )
+
     def _use_space_to_depth(self):
         # Qualcomm HTP does not support PixelUnshuffle, replace it with SpaceToDepth
         while True:
@@ -548,6 +735,32 @@ class OnnxOptimizer:
         if initializer is not None:
             return onnx.numpy_helper.to_array(initializer)
         raise ValueError(f"Constant {name} not found")
+
+    def _try_get_constant(self, name):
+        try:
+            return self._get_constant(name)
+        except ValueError:
+            return None
+
+    def _remove_unused_nodes_and_initializers(self):
+        onnxscript.optimizer.remove_unused_nodes(self._model)
+
+        def collect_used(graph) -> set[str]:
+            names = {output.name for output in graph.output}
+            for node in graph.node:
+                names.update(node.input)
+                for attr in node.attribute:
+                    if attr.type == onnx.AttributeProto.GRAPH:
+                        names.update(collect_used(attr.g))
+                    elif attr.type == onnx.AttributeProto.GRAPHS:
+                        for sub in attr.graphs:
+                            names.update(collect_used(sub))
+            return names
+
+        graph = self._graph
+        used = collect_used(graph)
+        for initializer in [initializer for initializer in graph.initializer if initializer.name not in used]:
+            graph.initializer.remove(initializer)
 
     def _get_tensor_shape(self, name):
         for value_info in self._graph.value_info:
@@ -1003,6 +1216,135 @@ def convert_io_to_nhwc(
     graph.node.extend([*input_transposes, *nodes, *output_transposes])
 
     onnx.checker.check_model(model)
+
+
+def _qdq_fp32_node_block_list(model: onnx.ModelProto) -> list[str]:
+    """Names of QDQ nodes and the interior ops between DequantizeLinear and QuantizeLinear that must stay FP32."""
+    graph = model.graph
+    used_names = {node.name for node in graph.node if node.name}
+    for i, node in enumerate(graph.node):
+        if not node.name:
+            name = f"{node.op_type}_{i}"
+            while name in used_names:
+                name += "_"
+            node.name = name
+            used_names.add(name)
+
+    producers = {output: node for node in graph.node for output in node.output}
+    const_vals = {init.name for init in graph.initializer} | {
+        output for node in graph.node if node.op_type == "Constant" for output in node.output
+    }
+    dq_outputs = {output for node in graph.node if node.op_type == "DequantizeLinear" for output in node.output}
+    fp32_vals = set(dq_outputs)
+
+    # Forward fixed point from DequantizeLinear, stopping at unquantized parameterized layers so
+    # separate QDQ spans cannot leak FP32 through intermediate FP16 layers.
+    _PARAMETERIZED_OPS = frozenset(
+        {"QuantizeLinear", "DequantizeLinear", "Conv", "ConvTranspose", "Gemm", "MatMul", "Gather"}
+    )
+    cand_interior: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for node in graph.node:
+            if node.name in cand_interior:
+                continue
+            if node.op_type == "Conv":
+                is_qdq_conv = len(node.input) >= 2 and node.input[0] in dq_outputs and node.input[1] in dq_outputs
+                if not is_qdq_conv:
+                    continue
+            elif node.op_type in _PARAMETERIZED_OPS:
+                continue
+            else:
+                inputs = [inp for inp in node.input if inp]
+                if not inputs or not any(inp in fp32_vals for inp in inputs):
+                    continue
+                if not all(inp in fp32_vals or inp in const_vals for inp in inputs):
+                    continue
+            cand_interior.add(node.name)
+            fp32_vals.update(node.output)
+            changed = True
+
+    # Keep only candidate interior nodes that feed a QuantizeLinear (leaving float span exits FP16).
+    interior: set[str] = set()
+    stack = [node for node in graph.node if node.op_type == "QuantizeLinear"]
+    while stack:
+        cur = stack.pop()
+        for inp in cur.input:
+            prev = producers.get(inp)
+            if prev is not None and prev.name in cand_interior and prev.name not in interior:
+                interior.add(prev.name)
+                stack.append(prev)
+
+    blocked = interior | {node.name for node in graph.node if node.op_type in ("QuantizeLinear", "DequantizeLinear")}
+    for node in graph.node:
+        if node.name in blocked:
+            for inp in node.input:
+                prev = producers.get(inp)
+                if prev is not None and prev.op_type == "Constant":
+                    blocked.add(prev.name)
+    return sorted(blocked)
+
+
+def convert_to_fp16_preserving_qdq(model: onnx.ModelProto) -> onnx.ModelProto:
+    """Converts non-quantized ops and I/O to FP16 while keeping QDQ spans unbroken in FP32."""
+    import warnings
+
+    from onnxconverter_common import float16
+
+    warnings.filterwarnings("ignore", category=UserWarning, module="onnxconverter_common.float16")
+
+    if not any(node.op_type == "QuantizeLinear" for node in model.graph.node):
+        return float16.convert_float_to_float16(model)
+
+    blocked = set(_qdq_fp32_node_block_list(model))
+    # onnxconverter_common.float16 assumes initializers are not in value_info; if shape inference populated
+    # value_info for initializers, it converts blocked-node initializers (weights/scales) to FP16 + Cast.
+    init_names = {init.name for init in model.graph.initializer}
+    kept_vi = [vi for vi in model.graph.value_info if vi.name not in init_names]
+    if len(kept_vi) != len(model.graph.value_info):
+        del model.graph.value_info[:]
+        model.graph.value_info.extend(kept_vi)
+    pre_existing_cast_outputs = {o for n in model.graph.node if n.op_type == "Cast" for o in n.output}
+    model = float16.convert_float_to_float16(model, node_block_list=sorted(blocked))
+
+    # Collapse fan-out Cast(FP32->FP16) -> Cast(FP16->FP32) pairs inserted between blocked FP32 QDQ nodes.
+    graph = model.graph
+    producers = {output: node for node in graph.node for output in node.output}
+
+    def cast_target(node: onnx.NodeProto | None) -> int | None:
+        if node is None or node.op_type != "Cast":
+            return None
+        for attr in node.attribute:
+            if attr.name == "to":
+                return attr.i
+        return None
+
+    rewire: dict[str, str] = {}
+    for node in graph.node:
+        if cast_target(node) != onnx.TensorProto.FLOAT or node.output[0] in pre_existing_cast_outputs:
+            continue
+        src = producers.get(node.input[0])
+        if src is None or cast_target(src) != onnx.TensorProto.FLOAT16 or src.output[0] in pre_existing_cast_outputs:
+            continue
+        origin = producers.get(src.input[0])
+        if origin is not None and origin.name in blocked:
+            rewire[node.output[0]] = src.input[0]
+
+    if rewire:
+        for node in graph.node:
+            for k, name in enumerate(node.input):
+                if name in rewire:
+                    node.input[k] = rewire[name]
+        while True:
+            used = {o.name for o in graph.output} | {inp for n in graph.node for inp in n.input}
+            dead = [n for n in graph.node if n.op_type == "Cast" and all(o not in used for o in n.output)]
+            if not dead:
+                break
+            for node in dead:
+                graph.node.remove(node)
+
+    return model
 
 
 def align_uint8_input_casts_to_fp16(model: onnx.ModelProto) -> None:

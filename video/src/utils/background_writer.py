@@ -13,17 +13,20 @@ class BackgroundWriter:
     def __init__(self, name: str = "background-writer"):
         self._name = name
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
+        self._failures: list[tuple[str, Exception]] = []
 
-    def submit(self, description: str, fn: Callable[[], object]) -> Future:
-        """Failures are logged, not raised."""
+    def submit(self, description: str, fn: Callable[[], object], *, critical: bool = False) -> Future:
+        """Failures are logged, not raised; raise_failures() raises the first critical task that has failed so far."""
         submitted = time.perf_counter()
 
         def run():
             started = time.perf_counter()
             try:
                 fn()
-            except Exception:
+            except Exception as error:
                 logging.exception(f"{self._name}: {description} failed")
+                if critical:
+                    self._failures.append((description, error))
                 return
             finished = time.perf_counter()
             logging.info(
@@ -31,6 +34,11 @@ class BackgroundWriter:
             )
 
         return self._executor.submit(run)
+
+    def raise_failures(self):
+        if self._failures:
+            description, error = self._failures[0]
+            raise RuntimeError(f"{self._name}: {description} failed") from error
 
     def close(self):
         start = time.perf_counter()

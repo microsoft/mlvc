@@ -15,10 +15,11 @@ YCBCR_WEIGHTS = {
 }
 
 
-def rgb_to_ycbcr420(rgb):
+def rgb_to_ycbcr420(rgb, *, color_range: Literal["full", "limited"] = "full"):
     """
     input is 3xhxw RGB float numpy array, in the range of [0, 1]
     output is y: 1xhxw, uv: 2x(h/2)x(w/2), in the range of [0, 1]
+    color_range: full range (legacy chroma center 0.5) or limited range (16-235 Y, 16-240 chroma)
     """
     c, h, w = rgb.shape
     assert c == 3
@@ -37,6 +38,9 @@ def rgb_to_ycbcr420(rgb):
 
     y = np.clip(y, 0.0, 1.0)
     uv = np.clip(uv, 0.0, 1.0)
+    if color_range == "limited":
+        y = (219 * y + 16) / 255
+        uv = (224 * (uv - 0.5) + 128) / 255
 
     return y, uv
 
@@ -61,13 +65,17 @@ def rgb_to_ycbcr444(rgb):
     return y, uv
 
 
-def ycbcr420_to_rgb(y, uv, order=1):
+def ycbcr420_to_rgb(y, uv, order=1, *, color_range: Literal["full", "limited"] = "full"):
     """
     y is 1xhxw Y float numpy array, in the range of [0, 1]
     uv is 2x(h/2)x(w/2) UV float numpy array, in the range of [0, 1]
     order: 0 nearest neighbor, 1: binear (default)
+    color_range: full range (legacy chroma center 0.5) or limited range (16-235 Y, 16-240 chroma)
     return value is 3xhxw RGB float numpy array, in the range of [0, 1]
     """
+    if color_range == "limited":
+        y = (y * 255 - 16) / 219
+        uv = (uv * 255 - 128) / 224 + 0.5
     uv = scipy.ndimage.zoom(uv, (1, 2, 2), order=order)
     cb = uv[0:1, :, :]
     cr = uv[1:2, :, :]
