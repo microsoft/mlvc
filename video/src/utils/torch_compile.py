@@ -61,7 +61,7 @@ class CompileSettings:
     # Static shapes; callers normalize input strides (see with_standard_strides) to avoid recompiles.
     dynamic: bool = False
     # Index CUDA graph tree outputs to avoid O(clip length^2) re-recording (see cudagraph_patches).
-    fast_cudagraph_recording: bool = False
+    fast_cudagraph_recording: bool = True
 
     def __post_init__(self):
         if self.mode is not None and self.options is not None:
@@ -76,7 +76,7 @@ class CompileSettings:
         # torch.compile accepts either mode or options; only default the mode for inductor without options.
         default_mode = "reduce-overhead" if options is None and backend == "inductor" else None
         mode = _typed(config, cls.MODE_KEY, default_mode, (str, type(None)))
-        fast_cudagraph_recording = _typed(config, cls.FAST_CUDAGRAPH_RECORDING_KEY, False, bool)
+        fast_cudagraph_recording = _typed(config, cls.FAST_CUDAGRAPH_RECORDING_KEY, True, bool)
         return cls(
             enabled=enabled,
             backend=backend,

@@ -37,6 +37,8 @@ model:
 benchmark_metrics:          # or benchmark_test for training validation
   my_dataset:
     calc_simple_vqa: true
+    # Frames scored per second (default: every frame); 1 is upstream's protocol
+    # simple_vqa_frames_per_second: 1
     # Training only: score every Nth epoch (default: test_interval, 0 disables)
     simple_vqa_test_interval: 5
 ```
@@ -52,20 +54,35 @@ dependencies (`lpips` and `pyfacer`).
   reconstructions directly; the benchmark adapter decodes existing encoded clips.
   SimpleVQA does not require `decoder_folder`, save/reload an MP4, or provide a
   separate file-path scoring API. Clips must be at least one second long.
-  The scorer retains sparse spatial samples and bounded motion windows, not the
-  full-resolution video.
+  The scorer retains the sampled spatial frames of seconds that are not scored yet
+  and bounded motion windows, not the full-resolution video.
+- **Sampling:** each whole second contributes `simple_vqa_frames_per_second` frames,
+  evenly spaced from its first frame (default: every frame). Each frame is regressed
+  with its second's SlowFast motion feature (32 frames from the second's first frame)
+  and the score is the mean. `simple_vqa_frames_per_second: 1` is upstream's protocol
+  (the first frame of each second) and reproduces scores computed before every-frame
+  scoring became the default. Scores with different sampling are not comparable, so
+  anchors and candidates must use the same setting; `compare_rd_video.py` rejects
+  comparisons between different settings.
 - **Preprocessing:** encoded benchmark videos use the existing FFmpeg YUV reader.
   SimpleVQA consumes the same reconstructed RGB tensor as the other RGB metrics,
-  converted to HWC uint8 with the same scaling/truncation as DeQA. YUV
+  converted to uint8 with the same scaling/truncation as DeQA. YUV
   reconstructions use the repository's `ycbcr2rgb`; native RGB reconstructions
   are used directly. No metric-specific decoder, temporary video, or direct
-  PyAV conversion is used.
+  PyAV conversion is used. Upstream's PIL resizing, cropping and normalization run
+  on the reconstruction's device through an exact reimplementation of Pillow's
+  bilinear resampling (`src/metrics/simple_vqa/pil_resize.py`), so the inputs are
+  bit-identical to upstream's preprocessing.
   This intentionally replaces the legacy OpenCV-compatible preprocessing:
   scores can differ from historical file-based SimpleVQA results.
-- **Output:** `ave_all_frame_simple_vqa` per sequence and QP in the metrics JSON.
+- **Output:** `ave_all_frame_simple_vqa` per sequence and QP in the metrics JSON,
+  with the sampling setting in `simple_vqa_frames_per_second` (`null`: every frame).
+  Results without that field predate the option and were scored at one frame per second.
   Higher is better; the score is the model's raw prediction, not normalized to MOS.
   If scoring fails, the value is `null` and `ave_all_frame_simple_vqa_error` explains
-  why; other QPs and metrics are unaffected.
+  why; other QPs and metrics are unaffected. `simple_vqa_frames_covered` is the number of
+  frames in the scored whole seconds; if any clip ends mid-second, the benchmark logs one
+  warning per testset with the share of frames covered.
 
 ## Notes
 
@@ -78,8 +95,8 @@ dependencies (`lpips` and `pyfacer`).
 - Use `--distortion_metrics simple_vqa` with `compare_rd_video.py` for RD plots
   and BD-rate. The `ave_all_frame_simple_vqa` field uses the existing
   frame-count-weighted aggregation and BD-rate path, as for DeQA.
-  The field name follows the existing metric convention: SimpleVQA
-  predicts one video score, not an average of independent frame predictions.
+  The field name follows the existing metric convention; the score is the mean of
+  the per-frame regressions of the sampled frames (see Sampling).
 - Default frame selection uses `all` only; explicit `i`/`p` is rejected.
   Datasets and clips must match across models. Within each model/dataset,
   every clip must have the same named rate ladder for frame-weighted pooling.

@@ -39,5 +39,6 @@ benchmark_metrics:
     calc_deqa_score_rgb: true
     deqa_max_num_frames: 30
     # calc_simple_vqa: true
+    # simple_vqa_frames_per_second: 1  # default: every frame; 1 is upstream's protocol
     intra_period: 0
     verbose_json: true

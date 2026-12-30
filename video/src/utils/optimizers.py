@@ -444,7 +444,7 @@ def muon_adamw_kwargs(model: nn.Module, flat_parameters: FlatParameters | None, 
         f"{module_name}.{name}" if module_name else name
         for module_name, module in model.named_modules()
         for name, _ in module.named_parameters(recurse=False)
-        if not (isinstance(module, _LAYERS) and name == "weight")
+        if not ((isinstance(module, _LAYERS) or getattr(module, "_is_conv_layer", False)) and name == "weight")
     }
     if flat_parameters is None:
         kwargs["non_layer_params"] = [p for n, p in model.named_parameters() if n in non_layer]

@@ -54,6 +54,7 @@ def test_simple_vqa_inference_matches_expected_score(tmp_path):
         stream = metric.start_video(
             total_frames=int(capture.get(cv2.CAP_PROP_FRAME_COUNT)),
             frame_rate=capture.get(cv2.CAP_PROP_FPS),
+            frames_per_second=1,
         )
         try:
             while True:
@@ -81,9 +82,7 @@ def stream_metric_stub(monkeypatch):
 
     metric = SimpleVQA.__new__(SimpleVQA)
     metric.device = "cpu"
-    metric.spatial_transform = transforms.Compose(
-        [transforms.Lambda(lambda image: torch.from_numpy(np.array(image)).permute(2, 0, 1).float())]
-    )
+    metric.spatial_transform = transforms.Compose([transforms.Lambda(lambda image: image.float())])
     metric.motion_transform = metric.spatial_transform
     metric._extract_motion_feature = lambda frames: torch.stack([frame[0, 0, 0] for frame in frames])
     monkeypatch.setattr(metric, "model", lambda spatial, motion: spatial.mean() + motion.mean(), raising=False)
@@ -107,6 +106,46 @@ def test_simple_vqa_loads_checkpoints_without_external_source(tmp_path, monkeypa
     assert not (checkpoints / "source").exists()
 
 
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA"))]
+)
+def test_simple_vqa_transforms_match_upstream_pil_transforms(tmp_path, monkeypatch, device):
+    from torchvision import transforms
+
+    from src.metrics.simple_vqa import scorer
+
+    (tmp_path / "SimpleVQA").mkdir()
+    for name in ("UGC_BVQA_model.pth", "SLOWFAST_8x8_R50.pyth"):
+        (tmp_path / "SimpleVQA" / name).touch()
+    monkeypatch.setattr(scorer, "resnet50", lambda: torch.nn.Linear(1, 1, bias=False))
+    monkeypatch.setattr(scorer.torch, "load", lambda path, **kwargs: {"weight": torch.tensor([[0.25]])})
+    monkeypatch.setattr(scorer, "_SlowFastFeatureExtractor", lambda path, device: torch.nn.Identity())
+    metric = scorer.SimpleVQA(str(tmp_path), "cpu", {})
+    upstream = (
+        transforms.Compose(
+            [
+                transforms.Resize(520),
+                transforms.CenterCrop(448),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            ]
+        ),
+        transforms.Compose(
+            [
+                transforms.Resize([224, 224]),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.45] * 3, std=[0.225] * 3),
+            ]
+        ),
+    )
+
+    for size in ((540, 960), (360, 640), (300, 200)):
+        image = np.random.default_rng(1).integers(0, 256, (*size, 3), dtype=np.uint8)
+        tensor = torch.from_numpy(image).permute(2, 0, 1).to(device)
+        for transform, upstream_transform in zip((metric.spatial_transform, metric.motion_transform), upstream):
+            assert torch.equal(transform(tensor).cpu(), upstream_transform(Image.fromarray(image)))
+
+
 @pytest.mark.parametrize("fps,frames", [(10, 20), (15, 47), (30, 65)])
 def test_simple_vqa_stream_matches_sampling_and_padding(fps, frames, monkeypatch):
     from src.metrics.simple_vqa.scorer import SimpleVQAStream
@@ -117,7 +156,7 @@ def test_simple_vqa_stream_matches_sampling_and_padding(fps, frames, monkeypatch
         metric, "model", lambda spatial, motion: observed.append((spatial.clone(), motion.clone())) or spatial.mean()
     )
     for offset in (0, 80):
-        stream = SimpleVQAStream(metric, total_frames=frames, frame_rate=fps)
+        stream = SimpleVQAStream(metric, total_frames=frames, frame_rate=fps, frames_per_second=1)
         for index in range(frames):
             stream.add_frame(np.full((4, 6, 3), index + offset, dtype=np.uint8))
         assert stream.finish() == pytest.approx(np.mean(np.arange(frames // fps) * fps) + offset)
@@ -126,6 +165,33 @@ def test_simple_vqa_stream_matches_sampling_and_padding(fps, frames, monkeypatch
         expected = np.minimum(np.arange(frames // fps)[:, None] * fps + np.arange(32), frames - 1) + offset
         torch.testing.assert_close(motion[0], torch.from_numpy(expected).float())
         assert not stream.active_motion and not stream.spatial_frames and not stream.completed_motion
+
+
+# every frame with a partial last second; 3 of 10 frames per second; a value capped at the frame rate, in batches
+@pytest.mark.parametrize("fps,frames,frames_per_second", [(10, 47, None), (10, 47, 3), (40, 85, 50)])
+def test_simple_vqa_stream_scores_sampled_frames_with_their_second_motion(fps, frames, frames_per_second, monkeypatch):
+    from src.metrics.simple_vqa.scorer import SPATIAL_BATCH_SIZE, SimpleVQAStream
+
+    metric = stream_metric_stub(monkeypatch)
+    calls = []
+
+    def per_frame_model(spatial, motion):
+        calls.append(spatial.shape[:2])
+        return spatial.flatten(2).mean(2).mean(1) + motion.flatten(2).mean(2).mean(1)
+
+    monkeypatch.setattr(metric, "model", per_frame_model)
+    stream = SimpleVQAStream(metric, total_frames=frames, frame_rate=fps, frames_per_second=frames_per_second)
+    for index in range(frames):
+        stream.add_frame(np.full((4, 6, 3), index, dtype=np.uint8))
+    seconds = frames // fps
+    count = min(frames_per_second or fps, fps)
+    offsets = [index * fps // count for index in range(count)]
+    motion = [np.minimum(second * fps + np.arange(32), frames - 1).mean() for second in range(seconds)]
+    expected = np.mean([second * fps + offset + motion[second] for second in range(seconds) for offset in offsets])
+    assert stream.finish() == pytest.approx(expected)
+    batches = [min(SPATIAL_BATCH_SIZE, count - start) for start in range(0, count, SPATIAL_BATCH_SIZE)]
+    assert calls == [(batch, 1) for _ in range(seconds) for batch in batches]
+    assert not stream.spatial_frames and not stream.completed_motion and not stream.scores
 
 
 def test_simple_vqa_stream_rejects_short_and_incomplete_videos(monkeypatch):
@@ -174,8 +240,8 @@ def test_simple_vqa_receives_each_reconstruction_without_decoder_folder(determin
     tester.rec_frame_writer_list = None
     tester._simple_vqa = metric
     tester._simple_vqa_streams = [
-        SimpleVQAStream(metric, total_frames=20, frame_rate=10),
-        SimpleVQAStream(metric, total_frames=20, frame_rate=10),
+        SimpleVQAStream(metric, total_frames=20, frame_rate=10, frames_per_second=1),
+        SimpleVQAStream(metric, total_frames=20, frame_rate=10, frames_per_second=1),
     ]
     tester._simple_vqa_errors = [None, None]
     before = torch.are_deterministic_algorithms_enabled()
@@ -310,6 +376,7 @@ def test_simple_vqa_preserves_container_fps_for_partial_clips(
     monkeypatch.setattr(model, "frame_rate", container_fps, raising=False)
     metric = Mock()
     metric.start_video.return_value.finish.return_value = 2.5
+    metric.start_video.return_value.seconds, metric.start_video.return_value.rounded_frame_rate = 2, 15
     task = EncoderTestTask(
         params=EncoderTestParams(is_yuv420=True, calc_psnr=False, calc_simple_vqa=True, max_n_frames=max_n_frames),
         dataset_name="test",
@@ -333,9 +400,11 @@ def test_simple_vqa_preserves_container_fps_for_partial_clips(
     ) as processor:
         monkeypatch.setattr(processor, "_process_frame", Mock(return_value=None))
         monkeypatch.setattr(processor, "_generate_result", Mock(return_value={}))
-        assert processor.run() == [{"ave_all_frame_simple_vqa": 2.5}]
+        assert processor.run() == [
+            {"ave_all_frame_simple_vqa": 2.5, "simple_vqa_frames_covered": 30, "simple_vqa_frames_per_second": None}
+        ]
 
-    metric.start_video.assert_called_once_with(total_frames=n_frames, frame_rate=expected_fps)
+    metric.start_video.assert_called_once_with(total_frames=n_frames, frame_rate=expected_fps, frames_per_second=None)
 
 
 @pytest.mark.parametrize("frame_rate", [None, 15])
@@ -500,4 +569,15 @@ def test_simple_vqa_rd_rejects_missing_scores(simple_vqa_rd, tmp_path):
     del data["set"]["a"]["2"]["ave_all_frame_simple_vqa"]
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="Invalid ave_all_frame_simple_vqa"):
+        simple_vqa_rd.main()
+
+
+def test_simple_vqa_rd_rejects_different_frame_sampling(simple_vqa_rd, tmp_path):
+    path = tmp_path / "candidate.json"
+    data = json.loads(path.read_text())
+    for points in data["set"].values():
+        for point in points.values():
+            point["simple_vqa_frames_per_second"] = None
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="different simple_vqa_frames_per_second: anchor: 1, candidate: every frame"):
         simple_vqa_rd.main()

@@ -383,6 +383,7 @@ class DMC(CompressionModel):
         network_mode: NetworkMode = NetworkMode.FP32,
         y_distribution_scale_step_in_log_space: bool = False,
         y_distribution_scale_input_in_index_space: bool = True,
+        w8a8_quant: dict[str, Any] | None = None,
     ):
 
         extra_qp = max(qp_shift)
@@ -544,7 +545,13 @@ class DMC(CompressionModel):
         self.qp_shift = tuple(qp_shift)
         self.frame_index_map = 0, 1, 0, 2, 0, 2, 0, 2
 
+        self.return_distillation_inputs = False
+
         self._register_load_state_dict_pre_hook(self._convert_legacy_state_dict)
+        if w8a8_quant:
+            from ..fake_quant import apply_fake_quant
+
+            apply_fake_quant(self, w8a8_quant)
 
     def _convert_legacy_state_dict(self, state_dict, *unused):
         rename_rules = {
@@ -750,6 +757,7 @@ class DMC(CompressionModel):
         x_hat, feature, memory = self.get_recon_and_feature(y_hat, ctx, q_decoder, memory, q_index, get_recon)
         if x_hat is not None:
             x_hat = self.unshift_output(x_hat)
+        recon_input = feature
         feature = torch.cat((feature, memory), dim=1)
 
         dpb = {
@@ -757,7 +765,7 @@ class DMC(CompressionModel):
             "ref_feature": feature,
         }
 
-        result = {
+        result: dict[str, Any] = {
             "dpb": dpb,
             "q_index": q_index,
             "z_raw": z_raw,
@@ -766,6 +774,17 @@ class DMC(CompressionModel):
             "y_hat": y_hat,
             "y_q": y_q,
         }
+
+        if self.return_distillation_inputs and self.training:
+            y_quant_step = apply_upper_lower_bound(params.chunk(2, 1)[0], lower=0.5)
+            result["distillation_inputs"] = {
+                "x": x,
+                "ctx": ctx,
+                "q_index": q_index,
+                "y": y,
+                "y_quant_step": y_quant_step,
+                "recon_input": recon_input,
+            }
 
         return result
 
@@ -931,7 +950,7 @@ class DMC(CompressionModel):
         bpp_z = bits_z / pixel_num
         bpp = bits / pixel_num
 
-        return {
+        out = {
             "bpp_y": bpp_y,
             "bpp_z": bpp_z,
             "bpp": bpp,
@@ -945,3 +964,6 @@ class DMC(CompressionModel):
             "y_raw": y_raw,
             "y_q": y_q,
         }
+        if "distillation_inputs" in result:
+            out["distillation_inputs"] = result["distillation_inputs"]
+        return out

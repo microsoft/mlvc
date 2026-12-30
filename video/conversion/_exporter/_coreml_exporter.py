@@ -131,10 +131,19 @@ class CoreMLExporter(BaseExporter):
         inputs = [_make_io_type(field, value, is_input=True) for field, value in iter_namedtuple(example_input)]
         outputs = [_make_io_type(field, value, is_input=False) for field, value in iter_namedtuple(example_output)]
 
+        has_int8_quantization = any(
+            node.kind() in ("aten::quantize_per_tensor", "aten::quantize_per_channel")
+            for node in traced_model.inlined_graph.nodes()
+        )
+        append_passes = list(self._coreml_append_pass_pipelines)
+        if has_int8_quantization and "mlvc::merge_const_gathers" not in append_passes:
+            # keeps the int8 ops on the Neural Engine (see the pass)
+            append_passes.insert(0, "mlvc::merge_const_gathers")
+
         pipeline = ct.PassPipeline.DEFAULT
         disabled_passes = set() if not fake_quantized else {"mlvc::pixel_shuffle_workaround"}
         prepend_passes = [p for p in self._coreml_prepend_pass_pipelines if p not in disabled_passes]
-        append_passes = [p for p in self._coreml_append_pass_pipelines if p not in disabled_passes]
+        append_passes = [p for p in append_passes if p not in disabled_passes]
         for i, pass_name in enumerate(prepend_passes):
             pipeline.insert_pass(i, pass_name)
         for pass_name in append_passes:
@@ -142,9 +151,10 @@ class CoreMLExporter(BaseExporter):
 
         compute_precision = ct.precision.FLOAT32 if self._precision == ModelPrecision.FP32 else ct.precision.FLOAT16
 
+        # int8 quantize/dequantize ops need the macOS14 (iOS17) opset
         if self._minimum_deployment_target is not None:
             deployment_target = getattr(ct.target, self._minimum_deployment_target)
-        elif fake_quantized or self._quantize_int8:
+        elif fake_quantized or self._quantize_int8 or has_int8_quantization:
             deployment_target = ct.target.macOS14
         else:
             deployment_target = ct.target.macOS13

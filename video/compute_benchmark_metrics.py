@@ -68,6 +68,7 @@ class ComputeBenchmarkMetricApp(BaseApp):
             calc_grid_artifacts=config.get("calc_grid_artifacts", False),
             calc_deqa_score_rgb=config.get("calc_deqa_score_rgb", False),
             calc_simple_vqa=config.get("calc_simple_vqa", False),
+            simple_vqa_frames_per_second=config.get("simple_vqa_frames_per_second"),
             calc_bits_estimates=False,
             frame_rate=config.get("frame_rate"),
             use_i_frame_model=use_i_frame_model,
@@ -149,6 +150,9 @@ class ComputeBenchmarkMetricApp(BaseApp):
             calc_grid_artifacts=decoder_config.get("calc_grid_artifacts", encoder_params.calc_grid_artifacts),
             calc_deqa_score_rgb=decoder_config.get("calc_deqa_score_rgb", encoder_params.calc_deqa_score_rgb),
             calc_simple_vqa=decoder_config.get("calc_simple_vqa", False),
+            simple_vqa_frames_per_second=decoder_config.get(
+                "simple_vqa_frames_per_second", encoder_params.simple_vqa_frames_per_second
+            ),
             frame_rate=decoder_config.get("frame_rate", encoder_params.frame_rate),
             use_i_frame_model=encoder_params.use_i_frame_model,
             i_frame_q_index_list=encoder_params.i_frame_q_index_list,

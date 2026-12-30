@@ -91,6 +91,7 @@ def create_video_model(config: dict[str, Any]):
             recon_ffn_channel_multiplier=config.get("recon_ffn_channel_multiplier"),
             feature_extractor_num_conv1_layers=config.get("feature_extractor_num_conv1_layers", 2),
             feature_extractor_num_conv2_layers=config.get("feature_extractor_num_conv2_layers", 4),
+            w8a8_quant=config.get("w8a8_quant"),
         )
     else:
         try:

@@ -16,10 +16,19 @@ from torch.nn.parallel.distributed import DistributedDataParallel
 
 from src.datasets.video_dataset import FastVideoFolder
 from src.datasets.weighted_dataset import WeightedDataset
+from src.losses.distillation import DistillationLoss
+from src.models.fake_quant import FakeQuantCalibrator
 from src.transforms.functional import rgb2ycbcr
 from src.utils.ane_mode import drift_simulation
 from src.utils.app import BaseTrainVideoApp, keep_optimizer_implementation
 from src.utils.flat_parameters import FlatParameters
+from src.utils.lr_policy import (
+    apply_lr_ratios,
+    build_lr_ratio_groups,
+    lr_ratios_by_param,
+    optimizer_param_names,
+    remap_optimizer_state_by_name,
+)
 from src.utils.stream_helper import get_state_dict
 from src.utils.torch_compile import CompileSettings, TorchCompileManager, with_standard_strides
 
@@ -131,11 +140,15 @@ class TrainVideoApp(BaseTrainVideoApp):
         self._optic_flow_loss = None
         self._on_train_step: Callable[[int], None] | None = None
         self._optimize_ddp: Any | None = None
+        self._fq_calibrator = FakeQuantCalibrator()
+        self._distillation = DistillationLoss()
+        self._applied_lr_ratios_key: Any = None
 
     def close(self):
         super().close()
         self._i_frame_model = None
         self._optic_flow_loss = None
+        self._distillation.close()
 
     @property
     def i_frame_model(self):
@@ -320,10 +333,26 @@ class TrainVideoApp(BaseTrainVideoApp):
         return super().get_trainable_parameters()
 
     def load_optimizer(self, train_state):
+        self._applied_lr_ratios_key = None
+        optimizer = self.create_optimizer()
+        if train_state is None:
+            return optimizer
+        opt_state = train_state["optimizer"]
         flat_parameters = self.flat_parameters
-        if flat_parameters is not None and train_state is not None:
-            train_state = dict(train_state, optimizer=flat_parameters.flatten_optimizer_state(train_state["optimizer"]))
-        return super().load_optimizer(train_state)
+        if "optimizer_param_names" in train_state and self.model is not None:
+            model = self.get_unwrapped_model(self.model)
+            assert model is not None
+            target_names = (
+                [[n for n, _ in model.named_parameters()]]
+                if flat_parameters is not None
+                else optimizer_param_names(model, optimizer.param_groups)
+            )
+            opt_state = remap_optimizer_state_by_name(opt_state, train_state["optimizer_param_names"], target_names)
+        if flat_parameters is not None:
+            opt_state = flat_parameters.flatten_optimizer_state(opt_state)
+        optimizer.load_state_dict(opt_state)
+        keep_optimizer_implementation(optimizer)
+        return optimizer
 
     def get_train_state(self, epoch):
         train_state = super().get_train_state(epoch)
@@ -331,6 +360,11 @@ class TrainVideoApp(BaseTrainVideoApp):
         if flat_parameters is not None:
             # Saved in the per-parameter layout so that training can resume with or without flat parameters.
             train_state["optimizer"] = flat_parameters.unflatten_optimizer_state(train_state["optimizer"])
+            train_state["optimizer_param_names"] = [[n for n, _ in flat_parameters.module.named_parameters()]]
+        elif self.optimizer is not None and self.model is not None:
+            model = self.get_unwrapped_model(self.model)
+            assert model is not None
+            train_state["optimizer_param_names"] = optimizer_param_names(model, self.optimizer.param_groups)
         return train_state
 
     def create_optimizer(self):
@@ -355,13 +389,19 @@ class TrainVideoApp(BaseTrainVideoApp):
         )
 
         me_module_names = getattr(model, "me_module_names", None)
+        lr_ratios = self.get_config_by_path("train.lr_ratios", default=None, expected_type=(dict, type(None)))
         flat_parameters = self.flat_parameters
         if optimizer_type is MuonAdamW:
             kwargs.update(muon_adamw_kwargs(model, flat_parameters, kwargs.get("muon_scope", "shape")))
         if flat_parameters is not None:
-            if me_module_names is not None:
+            if me_module_names is not None or lr_ratios:
                 raise ValueError("train.flat_parameters does not support per-module optimizer parameter groups")
             return optimizer_type(flat_parameters.flats.parameters(), **kwargs)
+
+        if lr_ratios:
+            if me_module_names is not None:
+                raise ValueError("train.lr_ratios cannot be combined with the motion estimation learning rate ratio")
+            return optimizer_type(build_lr_ratio_groups(model, lr_ratios), **kwargs)
 
         if me_module_names is not None:
             me_params = []
@@ -381,6 +421,13 @@ class TrainVideoApp(BaseTrainVideoApp):
             )
         else:
             return optimizer_type(model.parameters(), **kwargs)
+
+    def prepare_for_training(self):
+        super().prepare_for_training()
+        model = self.get_unwrapped_model(self.model)
+        assert model is not None
+        steps = self.get_config_by_path("train.w8a8_quant_calibration_steps", default=4, expected_type=int)
+        self._fq_calibrator.prepare(model, steps)
 
     @staticmethod
     def _has_prefix(name: str, prefixes: Iterable[str]):
@@ -541,6 +588,8 @@ class TrainVideoApp(BaseTrainVideoApp):
         if self.use_drift_loss and self._compiled_model is not self.get_unwrapped_model(self.model):
             # The drift decoder bypasses the wrappers. Removing them unfreezes all parameters, so it comes first.
             self._remove_model_wrappers("drift losses")
+        if config.get("distillation") and self._compiled_model is not self.get_unwrapped_model(self.model):
+            self._remove_model_wrappers("distillation")
         if self.flat_parameters is not None:
             self._check_flat_parameters_support(config)
 
@@ -573,7 +622,23 @@ class TrainVideoApp(BaseTrainVideoApp):
         noise_level = config.get("noise_level", 0.5)
         model.set_noise_level(noise_level)
 
-        model.set_use_ckpt(bool(config.get("use_backprop_checkpoints", False)))
+        use_ckpt = bool(config.get("use_backprop_checkpoints", False))
+        recon_ckpt = bool(config.get("backprop_checkpoint_recon", False))
+        if recon_ckpt and not use_ckpt:
+            raise ValueError("train.backprop_checkpoint_recon needs train.use_backprop_checkpoints")
+        model.set_use_ckpt(use_ckpt, recon_module=recon_ckpt)
+        distillation = config.get("distillation")
+        resolved_model_cfg = self._resolve_nested_ckpt_paths(self.model_config)
+        assert isinstance(resolved_model_cfg, dict)
+        teacher_path = (distillation or {}).get("teacher_ckpt_path")
+        self._distillation.configure(
+            model,
+            distillation,
+            model_config=resolved_model_cfg,
+            teacher_ckpt_path=self.resolve_path(teacher_path, default_source="checkpoints_mount")
+            or self.pretrained_checkpoint_path,
+            device=self.device,
+        )
 
         self.is_cascaded = is_cascaded
         self.is_rand_rate = is_rand_rate
@@ -904,10 +969,31 @@ class TrainVideoApp(BaseTrainVideoApp):
     def set_learning_rate(self, lr: float):
         assert self.optimizer is not None
         self._learning_rate = lr
-        # in cascaded training, per-group ratios scale the learning rate (e.g. 0.01 for motion estimation)
+        self._ensure_lr_ratios_applied()
+        # in cascaded training, per-group ratios scale the learning rate (e.g. 0.01 for motion estimation);
+        # lr_ratio (train.lr_ratios) always does
         is_cascaded = self.get_config_by_path("train.cascade", expected_type=bool)
         for g in self.optimizer.param_groups:
-            g["lr"] = lr * g.get("ratio", 1) if is_cascaded else lr
+            g["lr"] = lr * g.get("lr_ratio", 1) * (g.get("ratio", 1) if is_cascaded else 1)
+
+    def _ensure_lr_ratios_applied(self) -> None:
+        assert self.optimizer is not None
+        lr_ratios = self.get_config_by_path("train.lr_ratios", default=None, expected_type=(dict, type(None)))
+        if not lr_ratios:
+            key: Any = (id(self.optimizer), None)
+            if self._applied_lr_ratios_key != key:
+                apply_lr_ratios(self.optimizer.param_groups, None)
+                self._applied_lr_ratios_key = key
+            return
+        model = self.get_unwrapped_model(self.model)
+        assert model is not None
+        first_param = next(model.parameters(), None)
+        ratios_key = tuple(sorted((str(k), float(v)) for k, v in lr_ratios.items()))
+        key = (id(self.optimizer), id(model), id(first_param), ratios_key)
+        if self._applied_lr_ratios_key == key:
+            return
+        apply_lr_ratios(self.optimizer.param_groups, lr_ratios_by_param(model, lr_ratios))
+        self._applied_lr_ratios_key = key
 
     def _update_optimizer_params(self):
         params = self.get_config_by_path("train.optimizer.params", default=None)
@@ -929,6 +1015,7 @@ class TrainVideoApp(BaseTrainVideoApp):
                 g[n] = v
 
     def train_one_epoch(self, epoch):
+        self._fq_calibrator.start_epoch()
         with self.torch_compile.epoch_scope() as on_step:
             self._on_train_step = on_step
             try:
@@ -937,11 +1024,23 @@ class TrainVideoApp(BaseTrainVideoApp):
                 self._on_train_step = None
 
     def train_step(self, epoch, step, batch):
+        model = self.get_unwrapped_model(self.model)
+        assert model is not None
+        self._fq_calibrator.run_step(
+            epoch,
+            step,
+            model,
+            self.optimizer,
+            self.torch_compile,
+            lambda *, allow_guard_skip: self._train_step(epoch, step, batch, allow_guard_skip=allow_guard_skip),
+        )
+
+    def _train_step(self, epoch, step, batch, *, allow_guard_skip: bool = True):
         assert self.qp_num is not None
         assert self.training_lambdas is not None
 
-        if self._on_train_step is not None:
-            self._on_train_step(step)
+        if allow_guard_skip and self._on_train_step is not None:
+            self._on_train_step(self._fq_calibrator.effective_step(step))
 
         control_at_step = self.get_config_by_path("train.controller.at_step", default=False)
         if control_at_step:
@@ -1192,6 +1291,12 @@ class TrainVideoApp(BaseTrainVideoApp):
         ld = self.loss_func(rd, loss_target, lambdas=frame_lambdas, mask=mask)
         loss = ld.pop("loss")
 
+        distill_metrics: dict[str, torch.Tensor | None] = {}
+        if self._distillation.active:
+            loss, distill_metrics = self._distillation(
+                self.get_unwrapped_model(model), rd, loss_target, loss, reset_sequence=frame_idx == self.p_frame_offset
+            )
+
         drift_pixel = drift_feature = None
         if self.use_drift_loss:
             drift_pixel, drift_feature = self._drift_step(model, rd, dpb, frame_q_index, fa_idx)
@@ -1201,7 +1306,7 @@ class TrainVideoApp(BaseTrainVideoApp):
             )
 
         metric_names, metric_values = stack_frame_metrics(
-            loss, rd, ld, drift_pixel=drift_pixel, drift_feature=drift_feature
+            loss, rd, ld, drift_pixel=drift_pixel, drift_feature=drift_feature, **distill_metrics
         )
         return loss.mean(), rd["dpb"], metric_names, metric_values
 

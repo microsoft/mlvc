@@ -930,7 +930,7 @@ class BaseTrainApp(BaseApp):
 
     @property
     def async_save_dir_writes(self) -> bool:
-        return self.get_config_by_path("train.async_save_dir_writes", default=False, expected_type=bool)
+        return self.get_config_by_path("train.async_save_dir_writes", default=True, expected_type=bool)
 
     @property
     def background_writer(self) -> BackgroundWriter:
@@ -946,17 +946,22 @@ class BaseTrainApp(BaseApp):
             self._local_output_dir = path = tempfile.mkdtemp(prefix="train_outputs_")
         return path
 
-    def close_background_writer(self):
-        if self._background_writer is not None:
-            self._background_writer.close()
+    def close_background_writer(self, *, raise_failures: bool = False):
+        writer = self._background_writer
+        if writer is not None:
+            writer.close()
             self._background_writer = None
         if self._local_output_dir is not None:
             shutil.rmtree(self._local_output_dir, ignore_errors=True)
             self._local_output_dir = None
+        if writer is not None and raise_failures:
+            writer.raise_failures()
 
-    def run_save_dir_task(self, description: str, task: Callable[[], None]):
+    def run_save_dir_task(self, description: str, task: Callable[[], None], *, critical: bool = False):
+        """Runs task now, or with train.async_save_dir_writes in the background, where a failure is only logged;
+        a critical failure also fails the first checkpoint after it and the end of training."""
         if self.async_save_dir_writes:
-            self.background_writer.submit(description, task)
+            self.background_writer.submit(description, task, critical=critical)
         else:
             task()
 
@@ -1259,6 +1264,9 @@ class BaseTrainApp(BaseApp):
         assert self.model is not None
         model = self.get_unwrapped_model(self.model)
         assert model is not None
+        if self._background_writer is not None:
+            # stop instead of training on without the checkpoint; a restart resumes from the published one
+            self._background_writer.raise_failures()
 
         save_dir = self.save_dir
         os.makedirs(save_dir, exist_ok=True)
@@ -1268,8 +1276,13 @@ class BaseTrainApp(BaseApp):
         epoch_marker_name = os.path.join(save_dir, self.get_epoch_marker_name())
 
         start = time.perf_counter()
-        output_dir = self.local_output_dir if self.async_save_dir_writes else save_dir
-        files = [(os.path.join(output_dir, os.path.basename(name)), name) for name in (ckpt_name, state_name)]
+        names = (ckpt_name, state_name)
+        if self.async_save_dir_writes:
+            # staged names must not depend on the templates, which may differ only by directory
+            local_dir = self.local_output_dir
+            files = [(os.path.join(local_dir, f"checkpoint_{epoch}_{i}"), name) for i, name in enumerate(names)]
+        else:
+            files = [(name, name) for name in names]
         torch.save(model.state_dict(), files[0][0])
         torch.save(self.get_train_state(epoch), files[1][0])
 
@@ -1286,7 +1299,7 @@ class BaseTrainApp(BaseApp):
                         os.unlink(local_name)
             write_epoch_marker(epoch_marker_name, epoch, is_first_checkpoint=is_first_checkpoint)
 
-        self.run_save_dir_task(f"publishing checkpoint of epoch {epoch}", publish)
+        self.run_save_dir_task(f"publishing checkpoint of epoch {epoch}", publish, critical=True)
         logging.info(f"checkpoint at epoch {epoch} saved in {time.perf_counter() - start:.1f}s")
         return ckpt_name
 
@@ -1672,6 +1685,7 @@ class BaseTrainApp(BaseApp):
                     assert eval_model is not None
                     self.test_model(epoch, eval_model)
                     self._benchmarked_epoch.add(epoch)
+            self.close_background_writer(raise_failures=True)
         finally:
             self.close_background_writer()
 
@@ -1991,6 +2005,7 @@ class BaseTrainVideoApp(BaseTrainApp, abc.ABC):
             calc_lrwer_rgb=config.get("calc_lrwer_rgb", False),
             calc_deqa_score_rgb=self.is_testset_deqa_epoch(config, epoch),
             calc_simple_vqa=self.is_testset_simple_vqa_epoch(config, epoch),
+            simple_vqa_frames_per_second=config.get("simple_vqa_frames_per_second"),
             calc_hrd_metrics=config.get("calc_hrd_metrics", False),
             encode_bit_stream=config.get("encode_bit_stream", False),
             calc_bits_estimates=config.get("calc_bits_estimates", False),
@@ -2274,6 +2289,9 @@ class BaseTrainVideoApp(BaseTrainApp, abc.ABC):
             calc_vif=decoder_config.get("calc_vif", encoder_params.calc_vif),
             calc_grid_artifacts=decoder_config.get("calc_grid_artifacts", encoder_params.calc_grid_artifacts),
             calc_simple_vqa=self.is_testset_simple_vqa_epoch(config, epoch, decoder=True),
+            simple_vqa_frames_per_second=decoder_config.get(
+                "simple_vqa_frames_per_second", encoder_params.simple_vqa_frames_per_second
+            ),
             calc_hrd_metrics=decoder_config.get("calc_hrd_metrics", encoder_params.calc_hrd_metrics),
             frame_rate=decoder_config.get("frame_rate", encoder_params.frame_rate),
             use_i_frame_model=encoder_params.use_i_frame_model,

@@ -12,6 +12,7 @@ import re
 import shlex
 import time
 from collections.abc import Callable, Sequence
+from importlib import import_module
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -59,6 +60,31 @@ __all__ = [
 ]
 
 
+def _decoder_upscaler_ext():
+    try:
+        return import_module(".decoder_upscaler_ext", __package__)
+    except ModuleNotFoundError as exc:
+        if exc.name != f"{__package__}.decoder_upscaler_ext":
+            raise
+        return None
+
+
+def _decoder_upscalers() -> tuple[str, ...]:
+    ext = _decoder_upscaler_ext()
+    return (*FSR1_UPSCALERS, *(ext.DECODER_UPSCALERS if ext else ()))
+
+
+def _make_upscaler_writer(
+    name: str, writer: VideoWriter, *, color_range: Literal["full", "limited"], device: torch.device
+) -> VideoWriter:
+    if name in FSR1_UPSCALERS:
+        return Fsr1Writer(writer, name=name, color_range=color_range, device=device)
+    ext = _decoder_upscaler_ext()
+    if ext is None:
+        raise ValueError(f"Unknown decoder_upscaler {name!r}; expected one of {FSR1_UPSCALERS}")
+    return ext.make_writer(name, writer, color_range=color_range)
+
+
 @dataclasses.dataclass
 class EncoderTestParams:
     is_yuv420: bool
@@ -81,6 +107,7 @@ class EncoderTestParams:
     calc_lrwer_rgb: bool = False
     calc_deqa_score_rgb: bool = False
     calc_simple_vqa: bool = False
+    simple_vqa_frames_per_second: int | None = None  # None: every frame
     calc_hrd_metrics: bool = False
     calc_psnr_roi: bool = False
     calc_psnr: bool = True
@@ -366,9 +393,9 @@ class EncoderTestTaskProcessor:
                     color_range=task.color_range,
                 )
                 if task.params.decoder_upscaler is not None:
-                    writer = Fsr1Writer(
+                    writer = _make_upscaler_writer(
+                        task.params.decoder_upscaler,
                         writer,
-                        name=task.params.decoder_upscaler,
                         color_range=task.color_range,
                         device=self.device,
                     )
@@ -491,7 +518,9 @@ class EncoderTestTaskProcessor:
             for index in range(len(task.q_points)):
                 try:
                     self._simple_vqa_streams[index] = self._simple_vqa.start_video(
-                        total_frames=n_frames, frame_rate=self._simple_vqa_frame_rate / frame_step
+                        total_frames=n_frames,
+                        frame_rate=self._simple_vqa_frame_rate / frame_step,
+                        frames_per_second=params.simple_vqa_frames_per_second,
                     )
                 except Exception as error:
                     self._record_simple_vqa_error(index, error)
@@ -519,7 +548,12 @@ class EncoderTestTaskProcessor:
                         stream = self._simple_vqa_streams[index]
                         if stream is not None:
                             score = stream.finish()
-                            simple_vqa_results.append({"ave_all_frame_simple_vqa": score})
+                            simple_vqa_results.append(
+                                {
+                                    "ave_all_frame_simple_vqa": score,
+                                    "simple_vqa_frames_covered": stream.seconds * stream.rounded_frame_rate,
+                                }
+                            )
                         else:
                             simple_vqa_results.append(
                                 {
@@ -601,7 +635,8 @@ class EncoderTestTaskProcessor:
         test_time = time.time() - self.start_time
         results_dict = [self._generate_result(test_time, idx) for idx in range(len(self.task.q_points))]
         for result, simple_vqa in zip(results_dict, simple_vqa_results):
-            result.update(simple_vqa)
+            # the sampling lets compare_rd_video.py reject comparisons between different settings
+            result.update(simple_vqa, simple_vqa_frames_per_second=task.params.simple_vqa_frames_per_second)
         if task.params.calc_lrwer_rgb:
             for idx, result in enumerate(results_dict):
                 result["ave_lrwer_rgb"] = lrwer_rgb[idx]
@@ -1373,13 +1408,16 @@ class EncoderTestTaskProcessor:
             warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
             try:
                 torch.use_deterministic_algorithms(False)
+                frames = None
                 for index, stream in enumerate(self._simple_vqa_streams):
                     if stream is None:
                         continue
                     try:
-                        assert rgb_rec is not None
-                        frame = rgb_rec[index].permute(1, 2, 0).cpu().numpy()
-                        stream.add_frame((frame * 255).astype(np.uint8))
+                        if frames is None:
+                            assert rgb_rec is not None
+                            # truncates like the DeQA frames' astype(np.uint8)
+                            frames = (rgb_rec * 255).to(torch.uint8)
+                        stream.add_frame(frames[index])
                     except Exception as error:
                         self._record_simple_vqa_error(index, error)
             finally:
@@ -1572,10 +1610,9 @@ class EncoderTester:
             raise ValueError("bitrate_list can not be used with i_frame_q_index_list or p_frame_q_index_list")
 
         if params.decoder_upscaler is not None:
-            if params.decoder_upscaler not in FSR1_UPSCALERS:
-                raise ValueError(
-                    f"Unknown decoder_upscaler {params.decoder_upscaler!r}; expected one of {FSR1_UPSCALERS}"
-                )
+            upscalers = _decoder_upscalers()
+            if params.decoder_upscaler not in upscalers:
+                raise ValueError(f"Unknown decoder_upscaler {params.decoder_upscaler!r}; expected one of {upscalers}")
             if not params.decoder_folder_path or params.decoder_format != "mp4" or not params.is_yuv420:
                 raise ValueError("decoder_upscaler needs decoder_folder, decoder_format mp4 and yuv420")
             if params.decoder_size is None:
@@ -2099,7 +2136,31 @@ class EncoderTester:
         end_time = time.time()
 
         logging.info(f"{testset_name}: Total elapsed time: {(end_time - start_time) / 60:.1f} min")
+        if self.rank <= 0:
+            self._warn_partial_simple_vqa_coverage(testset_name, results)
         return results
+
+    @staticmethod
+    def _warn_partial_simple_vqa_coverage(testset_name, results):
+        clips = {
+            (dataset, seq): (rate["simple_vqa_frames_covered"], rate["i_frame_num"] + rate["p_frame_num"])
+            for dataset, seqs in results.items()
+            for seq, rates in seqs.items()
+            for rate in rates.values()
+            if "simple_vqa_frames_covered" in rate
+        }
+        partial = sum(covered < total for covered, total in clips.values())
+        if partial:
+            covered, total = map(sum, zip(*clips.values()))
+            logging.warning(
+                "%s: SimpleVQA scored whole seconds only: %d of %d frames (%.1f%%); %d of %d clips end mid-second",
+                testset_name,
+                covered,
+                total,
+                100 * covered / total,
+                partial,
+                len(clips),
+            )
 
 
 def run_encoder_test(
